@@ -9,7 +9,7 @@
 
 [Unit]
 Description=Tablet: the VPN lamp for waybar
-Documentation=https://github.com/NathanielInman/tablet
+Documentation=https://github.com/Lamproom/tablet
 PartOf=graphical-session.target
 After=graphical-session.target
 

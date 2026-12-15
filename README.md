@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/NathanielInman/tablet/actions/workflows/ci.yml"><img src="https://github.com/NathanielInman/tablet/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Lamproom/tablet/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/tablet/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/status-early%20(0.3)-ebcb8b" alt="Early, version 0.3">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
@@ -23,9 +23,9 @@
 
 On a single-line railway a driver may only enter the section while carrying
 the tablet, a metal token the signal box hands out one at a time, so two
-trains never meet in the tunnel. [Switchyard](https://github.com/NathanielInman/switchyard)
-dispatches your work, [Roundhouse](https://github.com/NathanielInman/roundhouse)
-says whether the machine is fit to run it, [Signal Box](https://github.com/NathanielInman/credential-broker)
+trains never meet in the tunnel. [Switchyard](https://github.com/Lamproom/switchyard)
+dispatches your work, [Roundhouse](https://github.com/Lamproom/roundhouse)
+says whether the machine is fit to run it, [Signal Box](https://github.com/Lamproom/credential-broker)
 hands out secrets, and Tablet says whether you are holding the token for the
 private line.
 
@@ -114,7 +114,7 @@ Tablet is at 0.3. It runs on Linux with Wayland and drives
 OpenVPN's Access Server and CloudConnexa; on Arch it is the `openvpn3` AUR
 package). Under Hyprland the drawer opens at the icon you clicked; under sway
 and niri it opens on the monitor you clicked. The
-[releases](https://github.com/NathanielInman/tablet/releases) have binaries
+[releases](https://github.com/Lamproom/tablet/releases) have binaries
 for x86_64 and aarch64 Linux, built on Ubuntu 24.04 (the drawer needs
 gtk4-layer-shell). To build it from source, with Rust 1.92 or newer:
 
@@ -123,7 +123,7 @@ gtk4-layer-shell). To build it from source, with Rust 1.92 or newer:
 # drawer's libraries
 sudo pacman -S --needed base-devel git rust gtk4 gtk4-layer-shell
 
-git clone https://github.com/NathanielInman/tablet
+git clone https://github.com/Lamproom/tablet
 cd tablet
 cargo build --release
 install -Dm755 target/release/tablet target/release/tablet-board -t ~/.local/bin/

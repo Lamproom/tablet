@@ -50,7 +50,7 @@ flowchart LR
 
 | Crate | Role |
 |---|---|
-| [`bar-anchor`](https://github.com/NathanielInman/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
+| [`bar-anchor`](https://github.com/Lamproom/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
 | `tablet-core` | The model, openvpn3's statuses and sessions (`openvpn.rs`), the checks (`checks.rs`), the doctor (`doctor.rs`), routing names to profiles (`route.rs`), the daemon's state (`state.rs`: events in, effects out), the bar line, config, the socket protocol and the waybar reader. No D-Bus, no UI. |
 | `tablet` | The `tablet` binary: daemon, CLI and waybar module. Owns the threads and the sockets, runs the probes and the doctor, and carries out the model's effects. The VPN client sits behind a driver (`driver/`): openvpn3 over zbus on Linux, which also runs `session-start` and reads systemd-resolved; no driver yet on Windows and macOS. |
 | `tablet-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, namespace `tablet`; takes the keyboard when it opens (`bar_anchor::outside`). |

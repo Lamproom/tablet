@@ -3,7 +3,7 @@
 # hero), so a change here reaches that README on its next build.
 
 name = "Tablet"
-repo = "https://github.com/NathanielInman/tablet"
+repo = "https://github.com/Lamproom/tablet"
 language = "Rust"
 # Its module in packages/waybar/.config/waybar/config.jsonc.
 module = "custom/tablet"
@@ -26,7 +26,7 @@ stow = "tablet"
 # Install from a clean Arch machine, run in order.
 install = [
   "sudo pacman -S --needed base-devel git rust gtk4 gtk4-layer-shell",
-  "git clone https://github.com/NathanielInman/tablet.git ~/Sites/tablet",
+  "git clone https://github.com/Lamproom/tablet.git ~/Sites/tablet",
   "cd ~/Sites/tablet && cargo build --release",
   "install -Dm755 target/release/tablet target/release/tablet-board -t ~/.local/bin/",
   "sudo install -Dm644 packaging/polkit/50-tablet.rules /etc/polkit-1/rules.d/50-tablet.rules",
