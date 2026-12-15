@@ -1,8 +1,10 @@
 <p align="center">
-  <img src="docs/assets/mark.svg" width="46" alt="">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/tablet-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/tablet-light.svg">
+    <img alt="Tablet" src="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/tablet-dark.svg" height="64">
+  </picture>
 </p>
-
-<h1 align="center">Tablet</h1>
 
 <p align="center">
   <img src="docs/assets/hero.svg" width="100%" alt="A floating waybar of frosted pills: workspaces, the window title, Tannoy&#x27;s song, then the lamps, where Tablet&#x27;s network lamp is dim. In a terminal an agent runs tablet need work for a Gradle build, and the lamp turns amber with the word asked. A click opens the Tablet drawer out of it: the agent&#x27;s request with its command, directory and unverified reason, and Connect work. A click on Connect turns the lamp into a pulsing ellipsis, then sign in while a browser finishes the web sign-in, then frost once both probes answered: the drawer holds work with its traffic graph, and the build runs in the terminal. The server goes quiet: the probes fail twice, the lamp says stale in orange and the drawer explains that openvpn3 says connected but nothing answers. A click on Reconnect brings it back. The Checks tab shows both probes, the resolvers and routing-only zones on tun0 and openvpn3&#x27;s counters; the History tab shows connected, stale, reconnected and an older dropped session. A click outside closes the drawer.">
@@ -16,6 +18,7 @@
 
 <p align="center">
   <a href="https://github.com/Lamproom/tablet/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/tablet/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Lamproom/tablet/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/tablet?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/status-early%20(0.3)-ebcb8b" alt="Early, version 0.3">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
