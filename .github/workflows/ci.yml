@@ -3,26 +3,33 @@ name: CI
 on:
   push:
     branches: [main]
-    # Docs, pictures and notes never change a build.
-    paths-ignore:
-      - "docs/**"
-      - "!docs/assets/suite.toml"
-      - "Pictures/**"
-      - "artwork/**"
-      - "LICENSE"
-      - "AGENTS.md"
+    # Docs, pictures and notes never change a build, except docs/assets/suite.toml.
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "docs/assets/suite.toml"
+      - "!Pictures/**"
+      - "!artwork/**"
+      - "!LICENSE"
+      - "!AGENTS.md"
   pull_request:
-    # Docs, pictures and notes never change a build.
-    paths-ignore:
-      - "docs/**"
-      - "Pictures/**"
-      - "artwork/**"
-      - "LICENSE"
-      - "AGENTS.md"
+    # Docs, pictures and notes never change a build, except docs/assets/suite.toml.
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "docs/assets/suite.toml"
+      - "!Pictures/**"
+      - "!artwork/**"
+      - "!LICENSE"
+      - "!AGENTS.md"
 
+# A pull request's new push replaces its old run. On main every commit's run
+# finishes so a superseded push never cancels main and turns the CI badge red.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Nothing here writes to the repository.
 permissions:
