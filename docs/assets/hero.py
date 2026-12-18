@@ -428,13 +428,13 @@ hero = kit.Hero(T, STILL, ALT, changes={
                       (UP2, "unchecked"), (PROVEN2, "held"), (RESET, "off")],
 })
 # The camera: the terminal, the drawer and the lamps under it, a faithful
-# crop of the 1920x1080 desk from the gap left of Tannoy's cover to the gap
+# crop of the 1920x1080 desk from the gap left of the window title to the gap
 # left of Timetable's clock.
-VIEW_X, VIEW_R = 476, 1462
+VIEW_X, VIEW_R = 290, 1462
 hero.view(kit.View(VIEW_X, 1080 - (VIEW_R - VIEW_X) * kit.CANVAS_H / kit.CANVAS_W, VIEW_R - VIEW_X))
 
 # The terminal the agent works in.
-TX, TY, TW, TH = 488, 572, 458, 440
+TX, TY, TW, TH = 460, 572, 458, 440
 hero.window(TX, TY, TW, TH, "kitty \u00b7 claude \u00b7 ~/Sites/storefront")
 svg: Svg = hero.svg
 
