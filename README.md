@@ -112,6 +112,15 @@ way. Reconnecting a tunnel that works takes a second press on the button too.
 
 ## Install
 
+**On Arch**, add [Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds#install) to your paru config once, then:
+
+```sh
+paru -Sy --pkgbuilds && paru -S lamproom-tablet-bin
+tablet doctor
+```
+
+The polkit rule below is at `/usr/share/doc/lamproom-tablet-bin/polkit/50-tablet.rules`.
+
 Tablet is at 0.3. It runs on Linux with Wayland and drives
 [openvpn3-linux](https://github.com/OpenVPN/openvpn3-linux) (the client for
 OpenVPN's Access Server and CloudConnexa; on Arch it is the `openvpn3` AUR
