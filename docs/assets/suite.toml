@@ -5,7 +5,7 @@
 name = "Tablet"
 repo = "https://github.com/Lamproom/tablet"
 language = "Rust"
-# Its module in packages/waybar/.config/waybar/config.jsonc.
+# Its lamp in Gantry's suite layout.
 module = "custom/tablet"
 # "Tablet for <purpose>" in the README's list of the suite.
 purpose = "the work VPN"

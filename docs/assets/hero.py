@@ -407,7 +407,7 @@ STILL = 8.0  # reduced motion: the drawer open, holding the tunnel
 
 # The README's alt text says the same.
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills, whose Tablet network lamp is dim. In a terminal an "
+    "A dark desktop under a floating Gantry bar of frosted pills, whose Tablet network lamp is dim. In a terminal an "
     "agent runs tablet need work for a Gradle build, and the lamp turns amber with the word asked. A click opens "
     "the Tablet drawer out of it: the agent's request with its command, directory and unverified reason, Connect "
     "work and Not now, over the work profile, which is off. A click on Connect work starts openvpn3: the lamp "
