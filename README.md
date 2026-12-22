@@ -17,7 +17,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Lamproom/tablet/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/tablet/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/tablet/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/tablet?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/status-early%20(0.3)-ebcb8b" alt="Early, version 0.3">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
@@ -127,7 +126,7 @@ OpenVPN's Access Server and CloudConnexa; on Arch it is the `openvpn3` AUR
 package). Under Hyprland the drawer opens at the icon you clicked; under sway
 and niri it opens on the monitor you clicked. The
 [releases](https://github.com/Lamproom/tablet/releases) have binaries
-for x86_64 and aarch64 Linux, built on Ubuntu 24.04 (the drawer needs
+for x86_64 Linux, built on Ubuntu 24.04 (the drawer needs
 gtk4-layer-shell). To build it from source, with Rust 1.92 or newer:
 
 ```sh
