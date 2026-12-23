@@ -39,8 +39,8 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bar-anchor"
-version = "0.5.0"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.5.0#90d4a2b89778ac1ec24fe01bb1e32e153bd44a9e"
+version = "0.7.0"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.7.0#f4dcbc8ac2dc80006021b03ac6bf21bf4552cc73"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -51,6 +51,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "toml",
 ]
 
 [[package]]
@@ -1006,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "tablet"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -1022,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "tablet-board"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -1033,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "tablet-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "bar-anchor",
