@@ -10,6 +10,10 @@
   <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills, whose Tablet network lamp is dim. In a terminal an agent runs tablet need work for a Gradle build, and the lamp turns amber with the word asked. A click opens the Tablet drawer out of it: the agent&#x27;s request with its command, directory and unverified reason, Connect work and Not now, over the work profile, which is off. A click on Connect work starts openvpn3: the lamp pulses an ellipsis, then says sign in while openvpn3 waits for the web sign-in, goes plain once the tunnel is up and frost once both probes answered through it, and the drawer holds work with its traffic graph while the build runs in the terminal. The server goes quiet: the probes fail twice, the lamp says stale in orange and the drawer says openvpn3 says connected but all 2 probes failed twice in a row. A click on Reconnect brings it back. The Checks tab shows both probes, the resolvers and the routing-only zone on tun0 and openvpn3&#x27;s counters; the History tab shows connected, stale, connected, sign in and an older disconnect. A click outside closes the drawer.">
 </p>
 
+<!-- docs -->
+<p align="center"><a href="https://lamproom.github.io/tablet/"><b>Docs</b></a>: setup, every command and every config key, on one page.</p>
+<!-- /docs -->
+
 <p align="center">
   <b>A VPN lamp in your bar that only says connected when the tunnel actually works.</b><br>
   openvpn3 sessions followed over D-Bus, probes that catch a tunnel gone stale,<br>
