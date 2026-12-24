@@ -53,3 +53,5 @@ addresses = false
 
 [theme]
 # font = "PragmataPro"   # the drawer's font family
+# from and accent are still read but ignored: colors are bar-anchor's palette,
+# restyled in ~/.config/bar-anchor/style.css or ~/.config/tablet/style.css.
