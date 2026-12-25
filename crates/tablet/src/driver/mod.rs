@@ -3,8 +3,10 @@
 //! keeps the state and the checks; a driver only talks to the client.
 //!
 //! On Linux the driver is openvpn3-linux on the system bus, with
-//! systemd-resolved for DNS. Windows and macOS have no driver yet: Tablet
-//! builds and runs there, shows no sessions, and says so in `tablet doctor`.
+//! systemd-resolved for DNS. On Windows and macOS it is the community
+//! openvpn through its management interface (`management.rs`), started by
+//! the OpenVPN interactive service on Windows (`interactive.rs`) and by
+//! Tablet's own root helper on macOS (`helper.rs`).
 
 use anyhow::Result;
 use std::net::IpAddr;
@@ -17,13 +19,13 @@ use tablet_core::openvpn::{Scan, Session, Status};
 
 #[cfg(target_os = "linux")]
 pub mod dbus;
+pub mod helper;
+pub mod interactive;
+pub mod management;
 #[cfg(target_os = "linux")]
 mod openvpn3;
-#[cfg(not(target_os = "linux"))]
-mod unsupported;
 
-/// Something the client told the driver. Only the Linux driver sends any
-/// so far.
+/// Something the client told the driver.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum Signal {
     /// Sessions came or went: read them all again.
@@ -84,10 +86,14 @@ pub trait Driver: Send + Sync {
 pub fn open() -> Result<Box<dyn Driver>> {
     #[cfg(target_os = "linux")]
     {
+        // The management driver runs here only under test.
+        if std::env::var("TABLET_DRIVER").as_deref() == Ok("management") {
+            return Ok(Box::new(management::Management::new()));
+        }
         Ok(Box::new(openvpn3::Openvpn3::connect()?))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Ok(Box::new(unsupported::Unsupported))
+        Ok(Box::new(management::Management::new()))
     }
 }

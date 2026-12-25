@@ -20,7 +20,7 @@ for whatever you change.
 - `tablet`: the daemon (`daemon.rs`: threads, sockets, `session-start`
   and probes around `state::Model`), the VPN client behind the `Driver`
   trait (`driver/`: openvpn3 and the zbus glue in `driver/dbus.rs` on Linux,
-  `driver/unsupported.rs` elsewhere), the CLI and the waybar module (one
+  `driver/management.rs`, `driver/interactive.rs` and `driver/helper.rs` for Windows and macOS), the CLI and the waybar module (one
   binary, `tablet`).
 - `tablet-board`: the Linux GTK4 layer-shell drawer. How it opens and
   where it sits (the spring and the stage) are bar-anchor's, as in every
@@ -29,9 +29,10 @@ for whatever you change.
 ## Build and test
 
 `cargo build --workspace --locked`, `cargo test --workspace --locked`,
-`cargo clippy --workspace --all-targets -- -D warnings` and `tools/e2e.sh`
+`cargo clippy --workspace --all-targets -- -D warnings`, `tools/e2e.sh`
 (the real daemon, bar and CLI against `tools/fake-openvpn3.py` on a private
-bus; CI runs it too). CI also runs `cargo deny check`. The drawer needs
+bus) and `tools/e2e-management.sh` (the same against the Windows and macOS
+driver, on Linux, with `tools/fake-openvpn2.py` in place of openvpn). CI also runs `cargo deny check`. The drawer needs
 gtk4-layer-shell; CI builds it with bar-anchor's `gtk4-layer-shell` action,
 and a `v*` tag is released by bar-anchor's shared release workflow after
 this repo's own checks (`.github/workflows/release.yml`). A release's notes

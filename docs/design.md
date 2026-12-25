@@ -52,7 +52,7 @@ flowchart LR
 |---|---|
 | [`bar-anchor`](https://github.com/Lamproom/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
 | `tablet-core` | The model, openvpn3's statuses and sessions (`openvpn.rs`), the checks (`checks.rs`), the doctor (`doctor.rs`), routing names to profiles (`route.rs`), the daemon's state (`state.rs`: events in, effects out), the bar line, config, the socket protocol and the waybar reader. No D-Bus, no UI. |
-| `tablet` | The `tablet` binary: daemon, CLI and waybar module. Owns the threads and the sockets, runs the probes and the doctor, and carries out the model's effects. The VPN client sits behind a driver (`driver/`): openvpn3 over zbus on Linux, which also runs `session-start` and reads systemd-resolved; no driver yet on Windows and macOS. |
+| `tablet` | The `tablet` binary: daemon, CLI and waybar module. Owns the threads and the sockets, runs the probes and the doctor, and carries out the model's effects. The VPN client sits behind a driver (`driver/`): openvpn3 over zbus on Linux, which also runs `session-start` and reads systemd-resolved; the community openvpn's management interface on Windows and macOS (started by the interactive service, or by Tablet's root helper). |
 | `tablet-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, namespace `tablet`; takes the keyboard when it opens (`bar_anchor::outside`). |
 
 ## Paths
@@ -96,14 +96,57 @@ The daemon talks to the VPN client through a driver: it lists and reads
 sessions, signals when they change (sessions came or went, one changed, a
 new status, the client's channel is gone), starts a profile's session with
 a command whose output it scans, disconnects a session, reads and sets the
-tunnel's DNS, and examines the client's health for the doctor. Linux has one
-driver, openvpn3 (below). Windows and macOS have none yet: the daemon, bar
-line, CLI, probes and history run, `alive` is false, there are no sessions,
-connecting fails with "Tablet has no VPN driver on <platform> yet", and the
-doctor reports the same. Which client each platform drives is an open
-decision (OpenVPN Connect has no headless control; the community openvpn
-2.x management interface, directly or under Tunnelblick, is the likely
-choice).
+tunnel's DNS, and examines the client's health for the doctor. Linux drives
+openvpn3 (below). Windows and macOS drive the community openvpn (2.6 or
+later) through its management interface (ruled 2026-12-01).
+
+### The management driver (Windows and macOS)
+
+The start command is Tablet itself, `tablet openvpn-start <ovpn> <seconds>
+<opener>`. It picks a free port on 127.0.0.1 and a random password, writes
+the password (mode 0600) and a note of the session (`sessions/<port>.json`:
+the profile's file, the port, the password, when, the server) to the state
+directory, and has openvpn started with `--config <ovpn> --management
+127.0.0.1 <port> <pwfile> --management-hold --management-query-passwords
+--auth-retry none --setenv IV_SSO openurl,webauth,crtext --push-peer-info`.
+It signs in to the management port, asks for `state on all`, releases the
+hold and follows the session: a `>INFOMSG:WEB_AUTH` page is printed and
+opened with `openvpn3.opener` (`explorer` on Windows and `open` on macOS
+while that is the Linux default), and it exits 0 once connected, or 1 with
+openvpn's words when the sign-in is refused or openvpn gives up.
+
+How openvpn is started is the platform's:
+
+- **Windows**: the OpenVPN interactive service (`openvpnserv`, the pipe
+  `\\.\pipe\openvpn\service`), as OpenVPN GUI does. Its startup message is
+  the working directory, the command line and stdin as UTF-16; it answers
+  with an error code and the process id. It sets routes and DNS for
+  openvpn without the user being an administrator; a profile outside
+  OpenVPN's config folders needs membership of "OpenVPN Administrators".
+- **macOS**: Tablet's root helper. `sudo tablet helper install` copies the
+  binary to `/Library/PrivilegedHelperTools/tablet-helper` and has launchd
+  run `tablet-helper helper serve` as root on `/var/run/tablet-helper.sock`.
+  It takes a profile, a port and a password (never openvpn's arguments),
+  and starts openvpn (Homebrew's or MacPorts') only for a profile owned by
+  whoever asked, writable by nobody else, with no directive that runs a
+  program, loads a library or reads a named file as root (key material must
+  be inline), and with `--script-security 1` after it.
+- **Linux**: only for tests. `TABLET_DRIVER=management` picks this driver
+  and `TABLET_OPENVPN` names the program to start;
+  `tools/e2e-management.sh` runs the daemon, bar and CLI against
+  `tools/fake-openvpn2.py`.
+
+The daemon follows each noted session on a management connection of its
+own (`state on all`, `bytecount 5`): `>STATE:` lines become openvpn3's
+status codes (CONNECTED, RECONNECTING, AUTH_PENDING as the web sign-in,
+EXITING as ended, or failed after a refusal or a `>FATAL:`), and the byte
+counts and reconnects its counters, so the rest of Tablet reads one kind of
+session. The management interface takes one client at a time, so the
+daemon reads a session only once its start command is done. A session's
+path is `mgmt:<port>`; `signal SIGTERM` disconnects it. When its openvpn is
+gone the session and its note go too. The tunnel's DNS is not read or set
+on Windows and macOS yet (`link_dns` says so), and the device name is not
+known there.
 
 The config watcher uses the system's file watcher on every platform
 (inotify, FSEvents, ReadDirectoryChangesW). On Linux a write counts when

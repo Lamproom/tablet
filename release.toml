@@ -1,5 +1,9 @@
 name = "tablet"
 bins = ["tablet", "tablet-board"]
 build_args = ["-p", "tablet", "-p", "tablet-board"]
-include = ["packaging/completions", "packaging/man", "packaging/systemd", "packaging/polkit", "packaging/examples"]
+windows_bins = ["tablet"]
+windows_build_args = ["-p", "tablet"]
+windows_archive = "zip"
+include = ["packaging/examples"]
+linux_include = ["packaging/completions", "packaging/man", "packaging/systemd", "packaging/polkit"]
 notes_file = "docs/releases/{version}.md"

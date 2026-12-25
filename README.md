@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://github.com/Lamproom/tablet/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/tablet?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.3)-ebcb8b" alt="Early, version 0.3">
+  <img src="https://img.shields.io/badge/status-early%20(0.4)-ebcb8b" alt="Early, version 0.4">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -124,14 +124,15 @@ tablet doctor
 
 The polkit rule below is at `/usr/share/doc/lamproom-tablet-bin/polkit/50-tablet.rules`.
 
-Tablet is at 0.3. It runs on Linux with Wayland and drives
+Tablet is at 0.4. It runs on Linux with Wayland and drives
 [openvpn3-linux](https://github.com/OpenVPN/openvpn3-linux) (the client for
 OpenVPN's Access Server and CloudConnexa; on Arch it is the `openvpn3` AUR
 package). Under Hyprland the drawer opens at the icon you clicked; under sway
 and niri it opens on the monitor you clicked. The
 [releases](https://github.com/Lamproom/tablet/releases) have binaries
 for x86_64 Linux, built on Ubuntu 24.04 (the drawer needs
-gtk4-layer-shell). To build it from source, with Rust 1.92 or newer:
+gtk4-layer-shell), and `tablet-x86_64-pc-windows-msvc.zip` for Windows. macOS
+builds from source. To build it from source, with Rust 1.92 or newer:
 
 ```sh
 # Arch: a compiler and pkgconf (base-devel), git, Rust (or rustup) and the
@@ -321,23 +322,23 @@ tablet daemon | restart [--force]
 ## Platforms
 
 Tablet is a Linux tool first: openvpn3-linux, systemd-resolved, waybar and
-a layer-shell drawer are all Linux pieces. The `tablet` binary also builds
-and runs on Windows and macOS, honestly short of a VPN:
+a layer-shell drawer are all Linux pieces. On Windows and macOS, the `tablet`
+daemon and CLI drive community OpenVPN 2.x through its management interface:
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Daemon and CLI | yes | yes (localhost port and token instead of a Unix socket) | yes |
-| VPN driver | openvpn3 over D-Bus | not yet | not yet |
-| Probes | yes | nothing to probe yet | nothing to probe yet |
+| VPN driver | openvpn3 over D-Bus | OpenVPN 2.x management via the interactive service (`\\.\pipe\openvpn\service`) | OpenVPN 2.x management via Tablet's root helper (`sudo tablet helper install`) |
+| Probes | yes | yes (plain TCP connects) | yes (plain TCP connects) |
 | DNS check | systemd-resolved | not yet | not yet |
-| Doctor | openvpn3's libraries and services | says there is no driver yet | says there is no driver yet |
+| Doctor | openvpn3's libraries and services | checks the OpenVPN interactive service pipe | checks Tablet's root helper socket |
 | Waybar module, drawer | yes | no (Linux desktop pieces) | no (Linux desktop pieces) |
 
-On Windows and macOS `tablet status`, `history` and `doctor` work, `why`
-knows the zones and no tunnel, nothing is probed on its own, and `connect`
-says there is no VPN driver on that platform yet. Which client Tablet drives
-there (OpenVPN Connect, the community openvpn client or Tunnelblick) is still
-being decided.
+On Windows and macOS, `tablet connect`, `disconnect`, `status`, `history`,
+`why`, `need` and `doctor` work with OpenVPN 2.x (including SAML web sign-in
+and traffic counters). DNS checks are not wired up for the management driver
+yet, and `TABLET_DRIVER=management` selects it on Linux for testing with
+`tools/e2e-management.sh`.
 
 ## How it works
 

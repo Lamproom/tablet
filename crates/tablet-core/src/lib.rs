@@ -7,6 +7,7 @@ pub mod bar;
 pub mod checks;
 pub mod config;
 pub mod doctor;
+pub mod management;
 pub mod model;
 pub mod openvpn;
 pub mod paths;

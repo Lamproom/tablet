@@ -222,6 +222,30 @@ pub fn run(args: &[String]) -> Result<i32> {
             return Ok(0);
         }
         "need" => return need(rest),
+        // The management driver's start command, run by the daemon.
+        "openvpn-start" => {
+            let (Some(ovpn), Some(secs)) = (rest.first(), rest.get(1)) else {
+                return Ok(misused(
+                    command,
+                    "openvpn-start <ovpn> <seconds> [<opener>]",
+                ));
+            };
+            let secs: u64 = secs.parse().unwrap_or(300);
+            let opener = rest.get(2).map(String::as_str).unwrap_or("xdg-open");
+            return crate::driver::management::start(
+                std::path::Path::new(ovpn),
+                std::time::Duration::from_secs(secs),
+                opener,
+            );
+        }
+        #[cfg(target_os = "macos")]
+        "helper" => {
+            return match rest.first().map(String::as_str) {
+                Some("serve") => crate::driver::helper::serve(),
+                Some("install") => crate::driver::helper::install(),
+                _ => Ok(misused(command, "helper install | serve")),
+            };
+        }
         _ => {}
     }
     let Some(spec) = SPECS.iter().find(|s| s.names.contains(&command)) else {
