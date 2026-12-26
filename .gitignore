@@ -1,2 +1,4 @@
 /target
 
+/.yard-cargo
+/.yard-out
