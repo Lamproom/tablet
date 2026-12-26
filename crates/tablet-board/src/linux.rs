@@ -69,18 +69,25 @@ pub fn main() -> glib::ExitCode {
             eprintln!("tablet-board: this compositor does not support wlr-layer-shell");
         }
         let (tx, rx) = async_channel::unbounded::<Msg>();
-        // One drawer open at a time across the apps: another app's drawer
-        // opening closes this one. Not boot::join_drawers: a drawer that
-        // finds another one listening exits, and only the error says so.
+        // One drawer open at a time across the apps; listen before Board::new
+        // so a concurrent double-spawn exits on AddrInUse before Presence can
+        // send BoardVisible { visible: false } or build GTK widgets.
+        let open_slot = std::sync::Arc::new(std::sync::OnceLock::<
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+        >::new());
         let drawers = if shot.is_none() {
+            let open = open_slot.clone();
             let tx = tx.clone();
             bar_anchor::drawers::listen("tablet", move || {
-                let _ = tx.send_blocking(Msg::OtherDrawerOpened);
+                if open
+                    .get()
+                    .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    let _ = tx.send_blocking(Msg::OtherDrawerOpened);
+                }
             })
             .inspect_err(|e| {
                 eprintln!("tablet-board: {e}");
-                // A daemon that was just started over did not know of the
-                // drawer there is, which has what it was to show by now.
                 if e.kind() == std::io::ErrorKind::AddrInUse {
                     std::process::exit(0);
                 }
@@ -90,6 +97,7 @@ pub fn main() -> glib::ExitCode {
             None
         };
         let board = Board::new(app, tx.clone(), shot.is_some());
+        let _ = open_slot.set(board.drawer().open_flag());
         // The drawers' shared look, Tablet's own widgets over it, and the
         // overrides in ~/.config/bar-anchor/style.css and Tablet's style.css.
         look::install(

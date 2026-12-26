@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tablet_core::checks::{self, Report};
 use tablet_core::config::Config;
-use tablet_core::model::{Ask, Entry, Phase, Red};
+use tablet_core::model::{Ask, Entry, Phase, Red, Snapshot};
 use tablet_core::protocol::{Event, Reply, Request, SubKind};
 use tablet_core::state::{Checking, Effect, Model};
 use tablet_core::transport::{Guard, Listener, Stream};
@@ -42,9 +42,15 @@ struct State {
     m: Model,
     boards: Vec<Sub>,
     bars: Vec<Sub>,
+    /// Whether a connected drawer reports itself visible on screen.
+    board_visible: bool,
+    /// Last snapshot sent to the drawer, for suppressing idle duplicates.
+    last_board_snap: Option<Snapshot>,
     /// A show the drawer has not received yet because it is still starting.
     pending: Option<Event>,
     board_started: Option<Instant>,
+    /// Detached drawer processes reaped via `try_wait` instead of dedicated threads.
+    reap: Vec<std::process::Child>,
     /// When each profile is due a check.
     due: HashMap<String, Instant>,
     /// Settled agent requests, waiting for their connection to pick them up.
@@ -93,13 +99,35 @@ pub struct Daemon {
     dirty_cv: Condvar,
     /// The socket this daemon listens on, to notice that it is gone.
     socket: Option<(u64, u64)>,
+    /// Monotonic origin and last time `state` was acquired, for non-blocking pings.
+    started: Instant,
+    heartbeat_ms: std::sync::atomic::AtomicU64,
 }
 
 type Shared = Arc<Daemon>;
 
 impl Daemon {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.beat();
+        guard
+    }
+
+    fn beat(&self) {
+        self.heartbeat_ms.store(
+            self.started.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn healthy(&self) -> bool {
+        if self.state.try_lock().is_ok() {
+            self.beat();
+            return true;
+        }
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let last_ms = self.heartbeat_ms.load(std::sync::atomic::Ordering::Relaxed);
+        now_ms.saturating_sub(last_ms) < 15_000
     }
 }
 
@@ -251,6 +279,67 @@ fn idle(st: &State) -> bool {
     st.children.is_empty() && !st.m.any_start()
 }
 
+/// Whether two snapshots are semantically identical (ignoring wall clock `now`).
+fn same_snapshot(a: &Snapshot, b: &Snapshot) -> bool {
+    a.version == b.version
+        && a.lamp == b.lamp
+        && a.word == b.word
+        && a.profiles == b.profiles
+        && a.others == b.others
+        && a.asks == b.asks
+        && a.doctor == b.doctor
+        && a.history == b.history
+        && a.openvpn3 == b.openvpn3
+        && a.unknown == b.unknown
+        && a.config_error == b.config_error
+}
+
+/// Clears board visibility tracking when no drawer remains connected.
+fn sync_board_presence(st: &mut State) {
+    if st.boards.is_empty() {
+        st.board_visible = false;
+        st.last_board_snap = None;
+    }
+}
+
+/// Sends the current snapshot to subscribed drawers when `force` is set, or
+/// when a drawer is visible and semantic state changed since the last push.
+fn push_snapshot(st: &mut State, force: bool) {
+    if st.boards.is_empty() {
+        st.board_visible = false;
+        st.last_board_snap = None;
+        return;
+    }
+    if !force {
+        if !st.board_visible {
+            return;
+        }
+        if st
+            .last_board_snap
+            .as_ref()
+            .is_some_and(|prev| same_snapshot(prev, &st.m.snap))
+        {
+            return;
+        }
+    }
+    let mut snap = st.m.snap.clone();
+    snap.now = now();
+    let ev = event_line(&Event::Snapshot {
+        snapshot: Box::new(snap),
+    });
+    if broadcast(&mut st.boards, &ev) == 0 {
+        st.board_visible = false;
+        st.last_board_snap = None;
+    } else {
+        st.last_board_snap = Some(st.m.snap.clone());
+    }
+}
+
+/// Reaps any detached drawer child that has exited without blocking.
+fn reap_children(st: &mut State) {
+    st.reap.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+}
+
 /// Recomputes the snapshot and pushes whatever changed.
 fn refresh(d: &Shared, st: &mut State) {
     // An upgrade waits for a start under way, and for what it ends first.
@@ -260,10 +349,7 @@ fn refresh(d: &Shared, st: &mut State) {
     st.m.set_clock(now() - mono());
     let effects = st.m.refresh(mono());
     carry_out(d, st, effects);
-    let ev = event_line(&Event::Snapshot {
-        snapshot: Box::new(st.m.snap.clone()),
-    });
-    broadcast(&mut st.boards, &ev);
+    push_snapshot(st, false);
 }
 
 fn carry_out(d: &Shared, st: &mut State, effects: Vec<Effect>) {
@@ -477,12 +563,25 @@ fn clocks() -> (f64, f64) {
 /// a few seconds later.
 fn watcher(d: Shared) {
     let mut last = clocks();
+    let mut last_doctor_check: Option<Instant> = None;
+    let mut seen_stamp: Option<Option<std::time::SystemTime>> = None;
     loop {
+        if last_doctor_check.is_none_or(|t| t.elapsed() >= DOCTOR_EVERY) {
+            last_doctor_check = Some(Instant::now());
+            let stamp = d.driver.stamp();
+            if seen_stamp.is_none() || stamp != seen_stamp.flatten() {
+                seen_stamp = Some(stamp);
+                let d2 = d.clone();
+                std::thread::spawn(move || examine(&d2));
+            }
+        }
         std::thread::sleep(WATCH_EVERY);
         {
             let mut st = d.lock();
+            reap_children(&mut st);
             st.bars.retain(|s| !s.gone());
             st.boards.retain(|s| !s.gone());
+            sync_board_presence(&mut st);
         }
         let now_clocks = clocks();
         let slept = (now_clocks.0 - last.0) - (now_clocks.1 - last.1);
@@ -512,20 +611,27 @@ fn watcher(d: Shared) {
                 retire(&mut st);
             }
         }
-        // Looked up before the lock: it reads files.
-        let offline = offline(&d);
-        let busy = {
+        // Looked up before the lock: it reads files. Only needed while a session is up.
+        let any_up = d.lock().m.snap.profiles.iter().any(|p| p.phase.up());
+        let offline = if any_up { offline(&d) } else { false };
+        let (busy, has_timers) = {
             let mut st = d.lock();
             st.m.set_offline(offline);
-            st.m.watching()
+            let busy = st.m.watching()
                 || st.m.snap.profiles.iter().any(|p| p.busy.is_some())
-                || !st.children.is_empty()
+                || !st.children.is_empty();
+            (busy, st.m.has_timers())
         };
         if busy {
             rescan(&d);
-        } else {
+        } else if has_timers {
             let mut st = d.lock();
             refresh(&d, &mut st);
+        } else if paths::exe_replaced() {
+            let mut st = d.lock();
+            if idle(&st) {
+                retire(&mut st);
+            }
         }
     }
 }
@@ -757,20 +863,6 @@ fn examine(d: &Shared) {
     let effect = st.m.set_doctor(found);
     carry_out(d, &mut st, effect.into_iter().collect());
     refresh(d, &mut st);
-}
-
-/// Runs the doctor at start and whenever the client may have been updated
-/// (for openvpn3, the dynamic linker's cache changed).
-fn doctor_watch(d: Shared) {
-    let mut seen = None;
-    loop {
-        let stamp = d.driver.stamp();
-        if seen.is_none() || stamp != seen.flatten() {
-            seen = Some(stamp);
-            examine(&d);
-        }
-        std::thread::sleep(DOCTOR_EVERY);
-    }
 }
 
 /// Splits a configured command line into words (no shell).
@@ -1478,7 +1570,7 @@ fn repair(d: &Shared) -> Result<String> {
 }
 
 /// Starts `tablet-board`, preferring the one installed next to `tablet`.
-fn spawn_board(desktop: BTreeMap<String, String>) {
+fn spawn_board(d: &Shared, desktop: BTreeMap<String, String>) {
     let local = paths::exe()
         .as_ref()
         .and_then(|e| e.parent())
@@ -1489,46 +1581,61 @@ fn spawn_board(desktop: BTreeMap<String, String>) {
         .unwrap_or_else(|| "tablet-board".into());
     let mut cmd = std::process::Command::new(&bin);
     cmd.stdin(std::process::Stdio::null()).envs(desktop);
+    crate::cli::detach(&mut cmd);
     if let Ok(f) = paths::open_log(&paths::board_log())
         && let Ok(f2) = f.try_clone()
     {
         cmd.stdout(f).stderr(f2);
     }
     match cmd.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        Ok(child) => {
+            let mut st = d.lock();
+            reap_children(&mut st);
+            st.reap.push(child);
         }
         Err(e) => log!("tablet: cannot start {}: {e}", bin.to_string_lossy()),
     }
 }
 
-fn to_board(st: &mut State, ev: Event) {
-    if broadcast(&mut st.boards, &event_line(&ev)) > 0 {
-        return;
-    }
-    let show = match ev {
-        Event::Toggle { anchor, tab } | Event::Show { anchor, tab } => Event::Show { anchor, tab },
-        other => other,
-    };
-    if matches!(show, Event::Hide) {
-        return;
-    }
-    st.pending = Some(show);
-    if st
-        .board_started
-        .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
-    {
+fn to_board(d: &Shared, ev: Event) {
+    let desktop = {
+        let mut st = d.lock();
+        if matches!(ev, Event::Toggle { .. } | Event::Show { .. }) && !st.boards.is_empty() {
+            push_snapshot(&mut st, true);
+        }
+        let sent = broadcast(&mut st.boards, &event_line(&ev));
+        sync_board_presence(&mut st);
+        if sent > 0 {
+            return;
+        }
+        let show = match ev {
+            Event::Toggle { anchor, tab } | Event::Show { anchor, tab } => {
+                Event::Show { anchor, tab }
+            }
+            other => other,
+        };
+        if matches!(show, Event::Hide) {
+            return;
+        }
+        st.pending = Some(show);
+        if !st
+            .board_started
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
+        {
+            return;
+        }
         st.board_started = Some(Instant::now());
-        let desktop = st.desktop.clone();
-        std::thread::spawn(move || spawn_board(desktop));
-    }
+        st.desktop.clone()
+    };
+    let d = d.clone();
+    std::thread::spawn(move || spawn_board(&d, desktop));
 }
 
 fn snapshot_reply(d: &Shared) -> Reply {
+    let mut snap = d.lock().m.snap.clone();
+    snap.now = now();
     Reply {
-        snapshot: Some(Box::new(d.lock().m.snap.clone())),
+        snapshot: Some(Box::new(snap)),
         ..Reply::ok()
     }
 }
@@ -1565,11 +1672,17 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
             }
         };
         let reply = match req {
-            Request::Ping => Reply {
-                version: Some(env!("CARGO_PKG_VERSION").into()),
-                stale: paths::exe_replaced(),
-                ..Reply::ok()
-            },
+            Request::Ping => {
+                if d.healthy() {
+                    Reply {
+                        version: Some(env!("CARGO_PKG_VERSION").into()),
+                        stale: paths::exe_replaced(),
+                        ..Reply::ok()
+                    }
+                } else {
+                    Reply::err("daemon state is stalled")
+                }
+            }
             Request::Quit => {
                 let _ = send_line(
                     &mut writer,
@@ -1584,8 +1697,10 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
                 match kind {
                     SubKind::Board => {
                         let sub = Sub::new(writer);
+                        let mut snap = st.m.snap.clone();
+                        snap.now = now();
                         let mut ok = sub.send(&event_line(&Event::Snapshot {
-                            snapshot: Box::new(st.m.snap.clone()),
+                            snapshot: Box::new(snap),
                         }));
                         if let Some(p) = st.pending.take() {
                             ok &= sub.send(&event_line(&p));
@@ -1605,20 +1720,34 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
                 return;
             }
             Request::Toggle { anchor, tab } => {
-                to_board(&mut d.lock(), Event::Toggle { anchor, tab });
+                to_board(&d, Event::Toggle { anchor, tab });
                 Reply::ok()
             }
             Request::Show { anchor, tab } => {
-                to_board(&mut d.lock(), Event::Show { anchor, tab });
+                to_board(&d, Event::Show { anchor, tab });
                 Reply::ok()
             }
             Request::Hide => {
                 let mut st = d.lock();
                 st.pending = None;
-                broadcast(&mut st.boards, &event_line(&Event::Hide));
+                st.board_visible = false;
+                st.last_board_snap = None;
+                if !st.boards.is_empty() {
+                    broadcast(&mut st.boards, &event_line(&Event::Hide));
+                    sync_board_presence(&mut st);
+                }
                 Reply::ok()
             }
-            Request::BoardVisible { .. } => Reply::ok(),
+            Request::BoardVisible { visible } => {
+                let mut st = d.lock();
+                st.board_visible = visible && !st.boards.is_empty();
+                if st.board_visible {
+                    push_snapshot(&mut st, true);
+                } else {
+                    st.last_board_snap = None;
+                }
+                Reply::ok()
+            }
             Request::Desktop { vars } => {
                 d.lock().desktop = tablet_core::protocol::desktop_vars(vars);
                 Reply::ok()
@@ -1784,8 +1913,11 @@ pub fn run() -> Result<i32> {
             m: Model::new(cfg, cfg_error, load_history(), load_red()),
             boards: vec![],
             bars: vec![],
+            board_visible: false,
+            last_board_snap: None,
             pending: None,
             board_started: None,
+            reap: vec![],
             due: HashMap::new(),
             resolved: HashMap::new(),
             refused_dns: HashMap::new(),
@@ -1799,6 +1931,8 @@ pub fn run() -> Result<i32> {
         dirty: Mutex::default(),
         dirty_cv: Condvar::new(),
         socket: tablet_core::transport::socket_id(),
+        started: Instant::now(),
+        heartbeat_ms: std::sync::atomic::AtomicU64::new(0),
     });
     // Watch first, then scan, so nothing that changes in between is lost.
     {
@@ -1821,7 +1955,6 @@ pub fn run() -> Result<i32> {
         ("watcher", watcher as fn(Shared)),
         ("reader", reader),
         ("checker", checker),
-        ("doctor", doctor_watch),
     ] {
         let d = d.clone();
         std::thread::Builder::new()
@@ -1897,5 +2030,78 @@ mod tests {
             vec!["kitty", "--hold", "sh", "-c"]
         );
         assert!(words("~/bin/x").first().unwrap().ends_with("/bin/x"));
+    }
+
+    fn empty_state() -> State {
+        State {
+            m: Model::default(),
+            boards: vec![],
+            bars: vec![],
+            board_visible: false,
+            last_board_snap: None,
+            pending: None,
+            board_started: None,
+            reap: vec![],
+            due: HashMap::new(),
+            resolved: HashMap::new(),
+            refused_dns: HashMap::new(),
+            children: HashMap::new(),
+            checking: HashMap::new(),
+            checks: 0,
+            desktop: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn board_visible_gates_and_deduplicates_snapshots() {
+        let (a, b) = pair();
+        b.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+        let mut reader = BufReader::new(b);
+        let mut st = empty_state();
+        st.boards.push(Sub::new(a));
+        st.m.snap.now = 10.0;
+        st.m.snap.word = "off".into();
+
+        // Hidden: regular refresh push is suppressed.
+        push_snapshot(&mut st, false);
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).is_err());
+
+        // Forced push (Show/Toggle/BoardVisible { visible: true }) sends even while hidden,
+        // and stamps a fresh `now` instead of the cached idle snapshot's timestamp.
+        push_snapshot(&mut st, true);
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let ev: Event = serde_json::from_str(&line).unwrap();
+        match ev {
+            Event::Snapshot { snapshot } => {
+                assert_eq!(snapshot.word, "off");
+                assert!(snapshot.now > 1000.0);
+            }
+            other => panic!("expected snapshot, got {other:?}"),
+        }
+
+        // Visible with only `now` advancing: suppressed.
+        st.board_visible = true;
+        st.m.snap.now = 20.0;
+        push_snapshot(&mut st, false);
+        line.clear();
+        assert!(reader.read_line(&mut line).is_err());
+
+        // Visible with a semantic change: sent.
+        st.m.snap.word = "held".into();
+        push_snapshot(&mut st, false);
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains(r#""word":"held""#));
+
+        // Disconnecting all boards clears visibility and cached snapshot.
+        drop(reader);
+        for s in st.boards.drain(..) {
+            s.finish();
+        }
+        sync_board_presence(&mut st);
+        assert!(!st.board_visible);
+        assert!(st.last_board_snap.is_none());
     }
 }

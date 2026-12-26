@@ -15,6 +15,7 @@
 //! Everything here reads files; nothing runs a program.
 
 use serde::{Deserialize, Serialize};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// The doctor's findings.
@@ -98,47 +99,137 @@ pub fn elf_kind(data: &[u8]) -> Option<(u8, u16)> {
     Some((data[4], u16::from_le_bytes([data[18], data[19]])))
 }
 
-/// The `DT_NEEDED` sonames and the `DT_RUNPATH`/`DT_RPATH` directories of a
-/// 64- or 32-bit little-endian ELF file. `None` when it is not one (a
-/// script, a static binary has no needs and returns empty lists).
-pub fn elf_needs(data: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
-    if data.len() < 64 || &data[..4] != b"\x7fELF" || data[5] != 1 {
+fn u16_le(buf: &[u8], o: usize) -> Option<u64> {
+    let b = buf.get(o..o + 2)?;
+    Some(u16::from_le_bytes([b[0], b[1]]) as u64)
+}
+
+fn u32_le(buf: &[u8], o: usize) -> Option<u64> {
+    let b = buf.get(o..o + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64)
+}
+
+fn u64_le(buf: &[u8], o: usize) -> Option<u64> {
+    let b = buf.get(o..o + 8)?;
+    Some(u64::from_le_bytes(b.try_into().ok()?))
+}
+
+/// Maximum program header table bytes read for one ELF file.
+const MAX_PHDR_BYTES: u64 = 64 * 1024;
+/// Maximum length of a single NUL-terminated string read from `DT_STRTAB`.
+const MAX_CSTR_BYTES: usize = 64 * 1024;
+
+/// Reads a NUL-terminated string starting at `start` using a small stack
+/// buffer so only the string bytes themselves are allocated.
+fn read_cstr<R: Read + Seek>(r: &mut R, start: u64, file_len: u64) -> Option<String> {
+    if start >= file_len {
         return None;
     }
-    let is64 = match data[4] {
+    r.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = [0u8; 256];
+    let mut out = Vec::new();
+    let mut pos = start;
+    while pos < file_len {
+        let want = (file_len - pos).min(buf.len() as u64) as usize;
+        let n = r.read(&mut buf[..want]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(end) = buf[..n].iter().position(|&b| b == 0) {
+            return Some(if out.is_empty() {
+                String::from_utf8_lossy(&buf[..end]).into_owned()
+            } else {
+                out.extend_from_slice(&buf[..end]);
+                String::from_utf8_lossy(&out).into_owned()
+            });
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() > MAX_CSTR_BYTES {
+            return None;
+        }
+        pos += n as u64;
+    }
+    None
+}
+
+struct ElfInfo {
+    kind: (u8, u16),
+    needed: Vec<String>,
+    paths: Vec<String>,
+}
+
+/// Reads the ELF kind `(class, machine)`, `DT_NEEDED` sonames, and
+/// `DT_RUNPATH`/`DT_RPATH` directories by seeking only to the ELF header,
+/// program headers, `PT_DYNAMIC` entries, and referenced strings.
+fn read_elf<R: Read + Seek>(r: &mut R) -> Option<ElfInfo> {
+    let file_len = r.seek(SeekFrom::End(0)).ok()?;
+    if file_len < 64 {
+        return None;
+    }
+    r.seek(SeekFrom::Start(0)).ok()?;
+    let mut ehdr = [0u8; 64];
+    r.read_exact(&mut ehdr).ok()?;
+    if &ehdr[..4] != b"\x7fELF" || ehdr[5] != 1 {
+        return None;
+    }
+    let class = ehdr[4];
+    let is64 = match class {
         2 => true,
         1 => false,
         _ => return None,
     };
-    let u16_at = |o: usize| {
-        data.get(o..o + 2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]) as u64)
-    };
-    let u32_at = |o: usize| {
-        data.get(o..o + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64)
-    };
-    let u64_at = |o: usize| {
-        data.get(o..o + 8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()))
-    };
-    let word = |o: usize| if is64 { u64_at(o) } else { u32_at(o) };
+    let kind = (class, u16::from_le_bytes([ehdr[18], ehdr[19]]));
     let (phoff, phentsize, phnum) = if is64 {
-        (u64_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?)
+        (
+            u64_le(&ehdr, 0x20)?,
+            u16_le(&ehdr, 0x36)?,
+            u16_le(&ehdr, 0x38)?,
+        )
     } else {
-        (u32_at(0x1c)?, u16_at(0x2a)?, u16_at(0x2c)?)
+        (
+            u32_le(&ehdr, 0x1c)?,
+            u16_le(&ehdr, 0x2a)?,
+            u16_le(&ehdr, 0x2c)?,
+        )
     };
+    if phnum == 0 {
+        return Some(ElfInfo {
+            kind,
+            needed: vec![],
+            paths: vec![],
+        });
+    }
+    let min_phentsize = if is64 { 40 } else { 20 };
+    if phentsize < min_phentsize {
+        return None;
+    }
+    let ph_bytes = phnum.checked_mul(phentsize)?;
+    if ph_bytes > MAX_PHDR_BYTES || phoff.checked_add(ph_bytes)? > file_len {
+        return None;
+    }
+    let mut phbuf = vec![0u8; ph_bytes as usize];
+    r.seek(SeekFrom::Start(phoff)).ok()?;
+    r.read_exact(&mut phbuf).ok()?;
+
     // Program headers: PT_LOAD maps addresses to file offsets, PT_DYNAMIC
     // is the dynamic section.
     let mut loads = vec![];
     let mut dynamic = None;
     for i in 0..phnum {
-        let h = (phoff + i * phentsize) as usize;
-        let ty = u32_at(h)?;
+        let h = (i * phentsize) as usize;
+        let ty = u32_le(&phbuf, h)?;
         let (offset, vaddr, filesz) = if is64 {
-            (u64_at(h + 8)?, u64_at(h + 16)?, u64_at(h + 32)?)
+            (
+                u64_le(&phbuf, h + 8)?,
+                u64_le(&phbuf, h + 16)?,
+                u64_le(&phbuf, h + 32)?,
+            )
         } else {
-            (u32_at(h + 4)?, u32_at(h + 8)?, u32_at(h + 16)?)
+            (
+                u32_le(&phbuf, h + 4)?,
+                u32_le(&phbuf, h + 8)?,
+                u32_le(&phbuf, h + 16)?,
+            )
         };
         match ty {
             1 => loads.push((vaddr, offset, filesz)),
@@ -147,48 +238,90 @@ pub fn elf_needs(data: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
         }
     }
     let Some((dyn_off, dyn_size)) = dynamic else {
-        return Some((vec![], vec![]));
+        return Some(ElfInfo {
+            kind,
+            needed: vec![],
+            paths: vec![],
+        });
     };
-    let entry = if is64 { 16 } else { 8 };
+    let entry = if is64 { 16u64 } else { 8u64 };
+    if dyn_off.checked_add(dyn_size)? > file_len {
+        return None;
+    }
+    r.seek(SeekFrom::Start(dyn_off)).ok()?;
     let mut needed = vec![];
     let mut paths = vec![];
     let mut strtab = None;
-    let mut i = 0;
-    while i + entry <= dyn_size {
-        let o = (dyn_off + i) as usize;
-        let tag = word(o)?;
-        let val = word(o + entry as usize / 2)?;
-        match tag {
-            0 => break,
-            1 => needed.push(val),
-            5 => strtab = Some(val),
-            15 | 29 => paths.push(val),
-            _ => {}
+    // Stack buffer is a multiple of both 8-byte (ELF32) and 16-byte (ELF64) entries.
+    let mut dynbuf = [0u8; 512];
+    let mut i = 0u64;
+    let mut done = false;
+    while !done && i + entry <= dyn_size {
+        let rem = dyn_size - i;
+        let want = (rem.min(dynbuf.len() as u64) / entry * entry) as usize;
+        r.read_exact(&mut dynbuf[..want]).ok()?;
+        let mut o = 0usize;
+        while o + entry as usize <= want {
+            let (tag, val) = if is64 {
+                (u64_le(&dynbuf, o)?, u64_le(&dynbuf, o + 8)?)
+            } else {
+                (u32_le(&dynbuf, o)?, u32_le(&dynbuf, o + 4)?)
+            };
+            match tag {
+                0 => {
+                    done = true;
+                    break;
+                }
+                1 => needed.push(val),
+                5 => strtab = Some(val),
+                15 | 29 => paths.push(val),
+                _ => {}
+            }
+            o += entry as usize;
         }
-        i += entry;
+        i += want as u64;
     }
     let strtab = strtab?;
-    let to_file = |addr: u64| {
-        loads
-            .iter()
-            .find(|(v, _, sz)| addr >= *v && addr < v + sz)
-            .map(|(v, off, _)| addr - v + off)
-    };
-    let base = to_file(strtab)? as usize;
-    let string = |off: u64| -> Option<String> {
-        let start = base + off as usize;
-        let rest = data.get(start..)?;
-        let end = rest.iter().position(|b| *b == 0)?;
-        Some(String::from_utf8_lossy(&rest[..end]).into_owned())
-    };
-    let needed = needed.into_iter().filter_map(string).collect();
+    let base = loads
+        .iter()
+        .find(|(v, _, sz)| {
+            v.checked_add(*sz)
+                .is_some_and(|end| strtab >= *v && strtab < end)
+        })
+        .and_then(|(v, off, _)| (strtab - v).checked_add(*off))?;
+    if base >= file_len {
+        return None;
+    }
+    let needed = needed
+        .into_iter()
+        .filter_map(|off| {
+            base.checked_add(off)
+                .and_then(|s| read_cstr(r, s, file_len))
+        })
+        .collect();
     let paths = paths
         .into_iter()
-        .filter_map(string)
+        .filter_map(|off| {
+            base.checked_add(off)
+                .and_then(|s| read_cstr(r, s, file_len))
+        })
         .flat_map(|p| p.split(':').map(String::from).collect::<Vec<_>>())
         .filter(|p| !p.is_empty())
         .collect();
-    Some((needed, paths))
+    Some(ElfInfo {
+        kind,
+        needed,
+        paths,
+    })
+}
+
+/// The `DT_NEEDED` sonames and the `DT_RUNPATH`/`DT_RPATH` directories of a
+/// 64- or 32-bit little-endian ELF file. `None` when it is not one (a
+/// script, a static binary has no needs and returns empty lists).
+pub fn elf_needs(data: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
+    let mut cursor = Cursor::new(data);
+    let info = read_elf(&mut cursor)?;
+    Some((info.needed, info.paths))
 }
 
 /// Directories the dynamic linker searches: those listed in
@@ -299,18 +432,18 @@ struct Elf {
 
 impl Elf {
     fn read(file: &Path) -> Option<Elf> {
-        let data = std::fs::read(file).ok()?;
-        let kind = elf_kind(&data)?;
-        let (needed, paths) = elf_needs(&data)?;
+        let mut f = std::fs::File::open(file).ok()?;
+        let info = read_elf(&mut f)?;
         let origin = file
             .parent()
             .unwrap_or(Path::new("/"))
             .display()
             .to_string();
         Some(Elf {
-            kind,
-            needed,
-            paths: paths
+            kind: info.kind,
+            needed: info.needed,
+            paths: info
+                .paths
                 .iter()
                 .map(|p| PathBuf::from(p.replace("${ORIGIN}", &origin).replace("$ORIGIN", &origin)))
                 .collect(),
@@ -723,5 +856,145 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ok.summary(), "openvpn3 is fine (8 binaries link)");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn elf_read_matches_full_slice_parse() {
+        let exe = std::env::current_exe().unwrap();
+        let data = std::fs::read(&exe).unwrap();
+        let slice_kind = elf_kind(&data).unwrap();
+        let (slice_needed, slice_paths) = elf_needs(&data).unwrap();
+        let parsed = Elf::read(&exe).unwrap();
+        assert_eq!(parsed.kind, slice_kind);
+        assert_eq!(parsed.needed, slice_needed);
+        let origin = exe.parent().unwrap_or(Path::new("/")).display().to_string();
+        let expected_paths: Vec<PathBuf> = slice_paths
+            .iter()
+            .map(|p| PathBuf::from(p.replace("${ORIGIN}", &origin).replace("$ORIGIN", &origin)))
+            .collect();
+        assert_eq!(parsed.paths, expected_paths);
+    }
+
+    fn build_synthetic_elf(is64: bool, pad_dyn_entries: usize, long_rpath_len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; 4096 + long_rpath_len + pad_dyn_entries * 16];
+        buf[..4].copy_from_slice(b"\x7fELF");
+        buf[4] = if is64 { 2 } else { 1 };
+        buf[5] = 1; // little-endian
+        buf[18..20].copy_from_slice(&if is64 { 62u16 } else { 3u16 }.to_le_bytes());
+
+        let phoff = 64u64;
+        let phentsize = if is64 { 56u64 } else { 32u64 };
+        let phnum = 2u64;
+        let dyn_off = 256u64;
+        let str_off = dyn_off + (pad_dyn_entries as u64 + 6) * if is64 { 16 } else { 8 };
+        let str_vaddr = 0x10000 + str_off;
+
+        let mut strtab = vec![0u8];
+        let lib_off = strtab.len() as u64;
+        strtab.extend_from_slice(b"libdemo.so.1\0");
+        let rpath_off = strtab.len() as u64;
+        let long_rpath = format!("/opt/{}", "a".repeat(long_rpath_len));
+        strtab.extend_from_slice(long_rpath.as_bytes());
+        strtab.push(0);
+        let str_start = str_off as usize;
+        buf[str_start..str_start + strtab.len()].copy_from_slice(&strtab);
+
+        if is64 {
+            buf[0x20..0x28].copy_from_slice(&phoff.to_le_bytes());
+            buf[0x36..0x38].copy_from_slice(&(phentsize as u16).to_le_bytes());
+            buf[0x38..0x3a].copy_from_slice(&(phnum as u16).to_le_bytes());
+        } else {
+            buf[0x1c..0x20].copy_from_slice(&(phoff as u32).to_le_bytes());
+            buf[0x2a..0x2c].copy_from_slice(&(phentsize as u16).to_le_bytes());
+            buf[0x2c..0x2e].copy_from_slice(&(phnum as u16).to_le_bytes());
+        }
+
+        // PT_LOAD covering the whole file at vaddr 0x10000.
+        let file_len = buf.len();
+        let p0 = phoff as usize;
+        let p1 = p0 + phentsize as usize;
+        let dyn_size = (pad_dyn_entries as u64 + 6) * if is64 { 16 } else { 8 };
+        if is64 {
+            buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+            buf[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes());
+            buf[p0 + 16..p0 + 24].copy_from_slice(&0x10000u64.to_le_bytes());
+            buf[p0 + 32..p0 + 40].copy_from_slice(&(file_len as u64).to_le_bytes());
+
+            buf[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes());
+            buf[p1 + 8..p1 + 16].copy_from_slice(&dyn_off.to_le_bytes());
+            buf[p1 + 32..p1 + 40].copy_from_slice(&dyn_size.to_le_bytes());
+        } else {
+            buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+            buf[p0 + 4..p0 + 8].copy_from_slice(&0u32.to_le_bytes());
+            buf[p0 + 8..p0 + 12].copy_from_slice(&0x10000u32.to_le_bytes());
+            buf[p0 + 16..p0 + 20].copy_from_slice(&(file_len as u32).to_le_bytes());
+
+            buf[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes());
+            buf[p1 + 4..p1 + 8].copy_from_slice(&(dyn_off as u32).to_le_bytes());
+            buf[p1 + 16..p1 + 20].copy_from_slice(&(dyn_size as u32).to_le_bytes());
+        }
+
+        let mut d = dyn_off as usize;
+        let write_dyn = |buf: &mut [u8], pos: &mut usize, tag: u64, val: u64| {
+            if is64 {
+                buf[*pos..*pos + 8].copy_from_slice(&tag.to_le_bytes());
+                buf[*pos + 8..*pos + 16].copy_from_slice(&val.to_le_bytes());
+                *pos += 16;
+            } else {
+                buf[*pos..*pos + 4].copy_from_slice(&(tag as u32).to_le_bytes());
+                buf[*pos + 4..*pos + 8].copy_from_slice(&(val as u32).to_le_bytes());
+                *pos += 8;
+            }
+        };
+        for _ in 0..pad_dyn_entries {
+            write_dyn(&mut buf, &mut d, 99, 0);
+        }
+        write_dyn(&mut buf, &mut d, 1, lib_off); // DT_NEEDED
+        write_dyn(&mut buf, &mut d, 29, rpath_off); // DT_RUNPATH
+        write_dyn(&mut buf, &mut d, 5, str_vaddr); // DT_STRTAB
+        write_dyn(&mut buf, &mut d, 0, 0); // DT_NULL
+        buf
+    }
+
+    #[test]
+    fn elf_seek_handles_32_64_chunks_and_corrupt_inputs() {
+        // 64-bit ELF spanning >512B dynamic chunk and >256B string buffer.
+        let elf64 = build_synthetic_elf(true, 40, 300);
+        let (needed, paths) = elf_needs(&elf64).unwrap();
+        assert_eq!(needed, vec!["libdemo.so.1"]);
+        assert_eq!(paths, vec![format!("/opt/{}", "a".repeat(300))]);
+
+        // 32-bit ELF.
+        let elf32 = build_synthetic_elf(false, 4, 16);
+        let (needed32, paths32) = elf_needs(&elf32).unwrap();
+        assert_eq!(needed32, vec!["libdemo.so.1"]);
+        assert_eq!(paths32, vec![format!("/opt/{}", "a".repeat(16))]);
+
+        // Truncated header, phdr table, dynamic table, and overflowing phoff.
+        assert!(elf_needs(&elf64[..32]).is_none());
+        assert!(elf_needs(&elf64[..100]).is_none());
+        assert!(elf_needs(&elf64[..400]).is_none());
+
+        let mut bad_ph = elf64.clone();
+        bad_ph[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(elf_needs(&bad_ph).is_none());
+
+        let mut bad_phent = elf64.clone();
+        bad_phent[0x36..0x38].copy_from_slice(&4u16.to_le_bytes());
+        assert!(elf_needs(&bad_phent).is_none());
+
+        let mut bad_dyn = elf64.clone();
+        let p1 = 64 + 56;
+        bad_dyn[p1 + 32..p1 + 40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(elf_needs(&bad_dyn).is_none());
+
+        // Missing NUL terminator before EOF yields empty needed list rather than panicking.
+        let mut unterminated = build_synthetic_elf(true, 0, 8);
+        let dyn_off = 256usize;
+        let str_off = dyn_off + 6 * 16;
+        let end_off = unterminated.len();
+        unterminated[str_off + 1..end_off].fill(b'x');
+        assert_eq!(elf_needs(&unterminated), Some((vec![], vec![])));
     }
 }

@@ -494,15 +494,15 @@ fn restart(force: bool) -> Result<i32> {
 
 /// Starts the daemon in the background when it is not running. A daemon
 /// whose binary an upgrade replaced is swapped for the new one first.
-fn ensure_daemon() -> Result<()> {
+fn ensure_daemon() -> Result<Option<std::process::Child>> {
     if tablet_core::transport::daemon_alive() {
         let stale = tablet_core::protocol::request_within(&Request::Ping, Duration::from_secs(1))
             .is_ok_and(|r| r.stale);
         if !stale || !stop_daemon() {
-            return Ok(());
+            return Ok(None);
         }
     }
-    start_daemon()
+    start_daemon().map(Some)
 }
 
 fn daemon_answers() -> bool {
@@ -512,7 +512,9 @@ fn daemon_answers() -> bool {
 /// Starts a daemon in the background and waits until one answers. A new
 /// daemon gives up when another holds the lock; one that gave up while
 /// nobody answers is started again (the old one was just leaving).
-fn start_daemon() -> Result<()> {
+/// Callers that stay alive (such as `tablet bar`) reap the returned handle;
+/// short-lived CLI commands drop it and let init adopt the detached daemon.
+fn start_daemon() -> Result<std::process::Child> {
     let exe = paths::exe().ok_or_else(|| anyhow!("cannot find the tablet binary"))?;
     let log = paths::daemon_log();
     let spawn = || -> Result<std::process::Child> {
@@ -531,8 +533,7 @@ fn start_daemon() -> Result<()> {
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
         if daemon_answers() {
-            std::thread::spawn(move || child.wait());
-            return Ok(());
+            return Ok(child);
         }
         if let Ok(Some(_)) = child.try_wait() {
             if tries == 0 {
@@ -581,10 +582,10 @@ fn open(toggle: bool, args: &Args) -> Result<i32> {
     Ok(0)
 }
 
-/// Its own session, so restarting the bar does not take the daemon with
-/// it.
+/// Runs `cmd` in its own session so restarting the bar does not take it down.
+/// Only `setsid` runs in `pre_exec` (async-signal-safe).
 #[cfg(unix)]
-fn detach(cmd: &mut std::process::Command) {
+pub(crate) fn detach(cmd: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: setsid is async-signal-safe.
     unsafe {
@@ -598,7 +599,7 @@ fn detach(cmd: &mut std::process::Command) {
 /// No console window, and out of the console's process group, so closing
 /// the terminal that started it does not end the daemon.
 #[cfg(windows)]
-fn detach(cmd: &mut std::process::Command) {
+pub(crate) fn detach(cmd: &mut std::process::Command) {
     use std::os::windows::process::CommandExt;
     // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
     cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
@@ -633,7 +634,7 @@ fn reexec_bar() {
 
 /// How long the bar takes a daemon that says nothing at its word before it
 /// asks whether it is still there.
-const BAR_QUIET: Duration = Duration::from_secs(15);
+const BAR_QUIET: Duration = Duration::from_secs(60);
 
 fn bar() -> Result<i32> {
     use tablet_core::protocol::Next;
@@ -642,6 +643,7 @@ fn bar() -> Result<i32> {
     let mut out = std::io::stdout().lock();
     let mut last = String::new();
     let mut started: Option<std::time::Instant> = None;
+    let mut spawned: Vec<std::process::Child> = vec![];
     let mut print = |line: &str, last: &mut String| -> std::io::Result<()> {
         if line != last {
             writeln!(out, "{line}")?;
@@ -651,6 +653,7 @@ fn bar() -> Result<i32> {
         Ok(())
     };
     loop {
+        spawned.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
         if paths::exe_replaced() {
             reexec_bar();
         }
@@ -674,7 +677,7 @@ fn bar() -> Result<i32> {
                                 &Request::Ping,
                                 Duration::from_secs(5),
                             )
-                            .is_ok();
+                            .is_ok_and(|r| r.ok);
                             match (&said, up) {
                                 (Some(l), true) => print(l, &mut last)?,
                                 (None, true) => {}
@@ -690,7 +693,9 @@ fn bar() -> Result<i32> {
             }
             Err(_) if started.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) => {
                 started = Some(std::time::Instant::now());
-                let _ = ensure_daemon();
+                if let Ok(Some(child)) = ensure_daemon() {
+                    spawned.push(child);
+                }
                 continue;
             }
             Err(_) => {}

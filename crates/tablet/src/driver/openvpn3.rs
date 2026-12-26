@@ -10,8 +10,11 @@
 use super::dbus;
 use super::{Driver, Signal, Sink};
 use anyhow::{Result, anyhow};
+use futures_core::Stream;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tablet_core::checks::Dns;
@@ -19,7 +22,7 @@ use tablet_core::config::{Config, DoctorConfig};
 use tablet_core::doctor::{self, Doctor};
 use tablet_core::openvpn::{BUS, IFACE, MANAGER_PATH, Scan, Session, Status};
 use zbus::message::Type as MsgType;
-use zbus::{Connection, MatchRule};
+use zbus::{Connection, MatchRule, MessageStream};
 
 pub struct Openvpn3 {
     /// For calls.
@@ -41,17 +44,25 @@ struct Owner {
 
 impl Owner {
     /// The message came from openvpn3's session manager.
-    fn sent(&self, msg: &zbus::Message) -> bool {
+    async fn sent(&self, msg: &zbus::Message) -> bool {
         let header = msg.header();
         let Some(sender) = header.sender().map(|s| s.as_str()) else {
             return false;
         };
-        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
-        if known.as_deref() != Some(sender) {
-            // A new session manager, or somebody else.
-            *known = dbus::owner(&self.calls, BUS).ok().flatten();
+        if self
+            .known
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(sender)
+        {
+            return true;
         }
-        known.as_deref() == Some(sender)
+        // A new session manager, or somebody else. Do not hold the mutex across await.
+        let current = dbus::owner_async(&self.calls, BUS).await.ok().flatten();
+        let matches = current.as_deref() == Some(sender);
+        *self.known.lock().unwrap_or_else(|e| e.into_inner()) = current;
+        matches
     }
 }
 
@@ -71,134 +82,189 @@ fn rule(iface: &str, member: &str) -> zbus::match_rule::Builder<'static> {
         .member(member.to_string())
 }
 
-/// Sessions created and destroyed.
-fn watch_manager(conn: &Connection, owner: &Owner, sink: &Sink) -> Result<()> {
-    let r = rule(IFACE, "SessionManagerEvent")
-        .sender(BUS)
-        .path(MANAGER_PATH.to_string())
-        .build()?;
-    let signals = dbus::signals(conn, r, 64)?;
-    // What changed before this could hear of it.
-    sink(Signal::Rescan);
-    for msg in signals {
-        if msg.is_ok_and(|m| owner.sent(&m)) {
-            sink(Signal::Rescan);
-        }
-    }
-    Err(anyhow!("the system bus closed"))
+const SIGNAL_QUEUE: usize = 256;
+
+fn match_rules() -> Result<Vec<MatchRule<'static>>> {
+    Ok(vec![
+        rule(IFACE, "SessionManagerEvent")
+            .sender(BUS)
+            .path(MANAGER_PATH.to_string())
+            .build()?,
+        rule(IFACE, "StatusChange")
+            .sender(BUS)
+            .path_namespace(MANAGER_PATH.to_string())
+            .build()?,
+        rule(dbus::PROPERTIES, "PropertiesChanged")
+            .sender(BUS)
+            .path_namespace(MANAGER_PATH.to_string())
+            .build()?,
+        rule(IFACE, "AttentionRequired")
+            .sender(BUS)
+            .path_namespace(MANAGER_PATH.to_string())
+            .build()?,
+        rule("org.freedesktop.DBus", "NameOwnerChanged")
+            .sender("org.freedesktop.DBus")
+            .path("/org/freedesktop/DBus")
+            .arg(0, BUS)
+            .build()?,
+    ])
 }
 
-/// A session's status moved on.
-fn watch_status(conn: &Connection, owner: &Owner, sink: &Sink) -> Result<()> {
-    let r = rule(IFACE, "StatusChange")
-        .sender(BUS)
-        .path_namespace(MANAGER_PATH.to_string())
-        .build()?;
-    let signals = dbus::signals(conn, r, 256)?;
-    sink(Signal::Rescan);
-    for msg in signals {
-        let Ok(msg) = msg else { continue };
-        if !owner.sent(&msg) {
-            continue;
-        }
-        let header = msg.header();
-        let Some(path) = header.path().map(|p| p.to_string()) else {
-            continue;
-        };
-        if path == MANAGER_PATH {
-            continue;
-        }
-        let Ok((major, minor, message)) = msg.body().deserialize::<(u32, u32, String)>() else {
-            continue;
-        };
-        sink(Signal::Status(
-            path,
-            Status {
-                major,
-                minor,
-                message,
-            },
-        ));
-    }
-    Err(anyhow!("the system bus closed"))
-}
-
-/// Property changes and sign-in prompts on a session.
-fn watch_props(conn: &Connection, owner: &Owner, sink: &Sink) -> Result<()> {
-    let r = MatchRule::builder()
-        .msg_type(MsgType::Signal)
-        .sender(BUS)
-        .path_namespace(MANAGER_PATH.to_string())
-        .build()?;
-    let signals = dbus::signals(conn, r, 256)?;
-    sink(Signal::Rescan);
-    for msg in signals {
-        let Ok(msg) = msg else { continue };
-        let header = msg.header();
-        let member = header.member().map(|m| m.to_string()).unwrap_or_default();
-        if !matches!(member.as_str(), "PropertiesChanged" | "AttentionRequired")
-            || !owner.sent(&msg)
+async fn add_matches(
+    conn: &Connection,
+    rules: &[MatchRule<'static>],
+) -> std::result::Result<Vec<String>, (anyhow::Error, Vec<String>)> {
+    let mut added = Vec::with_capacity(rules.len());
+    for r in rules {
+        let s = r.to_string();
+        if let Err(e) = conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "AddMatch",
+                &(s.as_str(),),
+            )
+            .await
         {
-            continue;
+            return Err((e.into(), added));
         }
-        let Some(path) = header.path().map(|p| p.to_string()) else {
-            continue;
-        };
-        if path == MANAGER_PATH {
-            continue;
-        }
-        sink(Signal::Reread(path));
+        added.push(s);
     }
-    Err(anyhow!("the system bus closed"))
+    Ok(added)
 }
 
-/// openvpn3's session manager starting or stopping.
-fn watch_names(conn: &Connection, _: &Owner, sink: &Sink) -> Result<()> {
-    let r = rule("org.freedesktop.DBus", "NameOwnerChanged")
-        .sender("org.freedesktop.DBus")
-        .path("/org/freedesktop/DBus")
-        .build()?;
-    let signals = dbus::signals(conn, r, 64)?;
-    sink(Signal::Rescan);
-    for msg in signals {
-        let Ok(msg) = msg else { continue };
-        // Only the bus itself can send as org.freedesktop.DBus.
-        if msg.header().sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus") {
-            continue;
-        }
-        let Ok((name, _, _)) = msg.body().deserialize::<(String, String, String)>() else {
-            continue;
-        };
-        if name == BUS {
-            let sink = sink.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
+async fn remove_matches(conn: &Connection, rules: &[String]) {
+    for s in rules {
+        let _ = conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "RemoveMatch",
+                &(s.as_str(),),
+            )
+            .await;
+    }
+}
+
+async fn dispatch_signal(msg: zbus::Message, owner: &Owner, sink: &Sink) {
+    if msg.message_type() != MsgType::Signal {
+        return;
+    }
+    let header = msg.header();
+    let iface = header.interface().map(|i| i.as_str()).unwrap_or_default();
+    let member = header.member().map(|m| m.as_str()).unwrap_or_default();
+    match (iface, member) {
+        (IFACE, "SessionManagerEvent") => {
+            if header.path().is_some_and(|p| p.as_str() == MANAGER_PATH) && owner.sent(&msg).await {
                 sink(Signal::Rescan);
-            });
+            }
         }
+        (IFACE, "StatusChange") => {
+            if !owner.sent(&msg).await {
+                return;
+            }
+            let Some(path) = header.path().map(|p| p.to_string()) else {
+                return;
+            };
+            if path == MANAGER_PATH {
+                return;
+            }
+            let Ok((major, minor, message)) = msg.body().deserialize::<(u32, u32, String)>() else {
+                return;
+            };
+            sink(Signal::Status(
+                path,
+                Status {
+                    major,
+                    minor,
+                    message,
+                },
+            ));
+        }
+        (dbus::PROPERTIES, "PropertiesChanged") | (IFACE, "AttentionRequired") => {
+            if !owner.sent(&msg).await {
+                return;
+            }
+            let Some(path) = header.path().map(|p| p.to_string()) else {
+                return;
+            };
+            if path == MANAGER_PATH {
+                return;
+            }
+            sink(Signal::Reread(path));
+        }
+        ("org.freedesktop.DBus", "NameOwnerChanged") => {
+            // Only the bus itself can send as org.freedesktop.DBus.
+            if header.sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus") {
+                return;
+            }
+            let Ok((name, _, new_owner)) = msg.body().deserialize::<(String, String, String)>()
+            else {
+                return;
+            };
+            if name == BUS {
+                let mut known = owner.known.lock().unwrap_or_else(|e| e.into_inner());
+                *known = (!new_owner.is_empty()).then_some(new_owner);
+                drop(known);
+                let sink = sink.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    sink(Signal::Rescan);
+                });
+            }
+        }
+        _ => {}
     }
-    Err(anyhow!("the system bus closed"))
 }
 
-type Watcher = fn(&Connection, &Owner, &Sink) -> Result<()>;
-
-/// Keeps a watcher alive; says [`Signal::Gone`] when the bus itself is.
-fn keep(conn: &Connection, owner: &Owner, sink: &Sink, name: &'static str, f: Watcher) {
-    let conn = conn.clone();
-    let owner = owner.clone();
-    let sink = sink.clone();
-    std::thread::spawn(move || {
-        loop {
-            if let Err(e) = f(&conn, &owner, &sink) {
-                log!("tablet: {name} watcher: {e:#}");
+/// Watches all openvpn3 and bus name signals on one async loop.
+fn watch_signals(conn: &Connection, owner: &Owner, sink: &Sink) -> Result<()> {
+    let rules = match_rules()?;
+    zbus::block_on(async {
+        let mut stream = MessageStream::from(conn);
+        stream.set_max_queued(NonZeroUsize::new(SIGNAL_QUEUE).expect("non-zero"));
+        let added = match add_matches(conn, &rules).await {
+            Ok(added) => added,
+            Err((e, added)) => {
+                // Drop the stream first so RemoveMatch replies cannot stall behind a full queue.
+                drop(stream);
+                remove_matches(conn, &added).await;
+                return Err(e);
             }
-            if !dbus::bus_alive(&conn) || !dbus::bus_alive(&owner.calls) {
-                log!("tablet: the system bus is gone");
-                sink(Signal::Gone);
+        };
+        // What changed before this could hear of it.
+        sink(Signal::Rescan);
+        while let Some(item) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
+        {
+            if let Ok(msg) = item {
+                dispatch_signal(msg, owner, sink).await;
             }
-            std::thread::sleep(Duration::from_secs(2));
         }
-    });
+        drop(stream);
+        remove_matches(conn, &added).await;
+        Err(anyhow!("the system bus closed"))
+    })
+}
+
+/// Keeps the signal watcher alive; says [`Signal::Gone`] when the bus itself is.
+fn keep(conn: Connection, owner: Owner, sink: Sink) {
+    std::thread::Builder::new()
+        .name("dbus-signals".into())
+        .spawn(move || {
+            loop {
+                if let Err(e) = watch_signals(&conn, &owner, &sink) {
+                    log!("tablet: signal watcher: {e:#}");
+                }
+                if !dbus::bus_alive(&conn) || !dbus::bus_alive(&owner.calls) {
+                    log!("tablet: the system bus is gone");
+                    sink(Signal::Gone);
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        })
+        .ok();
 }
 
 impl Driver for Openvpn3 {
@@ -215,11 +281,7 @@ impl Driver for Openvpn3 {
             known: Arc::default(),
             calls: self.conn.clone(),
         };
-        let conn = &self.signals;
-        keep(conn, &owner, &sink, "session manager", watch_manager);
-        keep(conn, &owner, &sink, "status", watch_status);
-        keep(conn, &owner, &sink, "properties", watch_props);
-        keep(conn, &owner, &sink, "names", watch_names);
+        keep(self.signals.clone(), owner, sink);
     }
 
     /// `openvpn3 session-start --config <ovpn>`; openvpn3 opens the web

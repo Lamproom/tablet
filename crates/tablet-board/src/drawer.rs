@@ -25,6 +25,13 @@ pub enum Msg {
     Event(Event),
     /// The daemon is there (again).
     Up,
+    /// The daemon answered a visibility report.
+    Alive,
+    /// Reply to a quiet-period ping, tagged with its sequence number.
+    Pong {
+        seq: u64,
+        ok: bool,
+    },
     /// The daemon's stream ended: what is shown is the last there was.
     Lost,
     /// The config changed.
@@ -43,9 +50,96 @@ const GRAPH_SECS: usize = 60;
 /// How long a command's message stays in the notice line, and an error.
 const NOTICE_FOR: Duration = Duration::from_secs(4);
 const ERROR_FOR: Duration = Duration::from_secs(15);
-/// The daemon sends a snapshot every few seconds whatever happens; this long
-/// without one, it hangs.
+/// After this long without hearing from the daemon while open, ask it with
+/// `Ping` before treating it as offline.
 const QUIET_FOR: f64 = 20.0;
+/// How long the hidden drawer stays resident before exiting cleanly.
+const IDLE_EXIT: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PingOutcome {
+    Stale,
+    Alive { recovered: bool },
+    Lost { changed: bool },
+}
+
+/// Tracks daemon liveness so opening after a hidden period or idling while
+/// open never falsely flashes offline.
+#[derive(Clone, Copy, Default)]
+struct Liveness {
+    /// Since when there is no daemon behind this.
+    lost: Option<f64>,
+    /// When the last snapshot or ping reply came.
+    heard: f64,
+    /// A quiet-period ping is already in flight.
+    pinging: bool,
+    /// Bumped on reconnect, heard updates, and new pings to drop stale replies.
+    seq: u64,
+}
+
+impl Liveness {
+    /// Records a snapshot or visibility reply; returns true when recovering from lost.
+    fn heard_now(&mut self, now: f64) -> bool {
+        self.seq = self.seq.wrapping_add(1);
+        self.pinging = false;
+        self.heard = now;
+        self.lost.take().is_some()
+    }
+
+    /// Invalidates any in-flight ping after the daemon link reconnects.
+    fn reconnected(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.pinging = false;
+    }
+
+    /// Resets the quiet timer on open/show unless already known offline.
+    fn opened(&mut self, now: f64) {
+        if self.lost.is_none() {
+            self.heard = now;
+        }
+    }
+
+    /// Marks the daemon offline; returns true on transition from online.
+    fn lose(&mut self, now: f64) -> bool {
+        self.seq = self.seq.wrapping_add(1);
+        self.pinging = false;
+        if self.lost.is_none() {
+            let at = self.heard;
+            self.lost = Some(if at > 0.0 { at } else { now });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts one quiet-period ping when open past [`QUIET_FOR`], returning its sequence number.
+    fn begin_ping(&mut self, now: f64) -> Option<u64> {
+        if self.lost.is_none() && !self.pinging && self.heard > 0.0 && now - self.heard > QUIET_FOR
+        {
+            self.seq = self.seq.wrapping_add(1);
+            self.pinging = true;
+            Some(self.seq)
+        } else {
+            None
+        }
+    }
+
+    /// Applies a ping result only if it matches the latest sequence number.
+    fn finish_ping(&mut self, seq: u64, ok: bool, now: f64) -> PingOutcome {
+        if seq != self.seq {
+            return PingOutcome::Stale;
+        }
+        if ok {
+            PingOutcome::Alive {
+                recovered: self.heard_now(now),
+            }
+        } else {
+            PingOutcome::Lost {
+                changed: self.lose(now),
+            }
+        }
+    }
+}
 /// How long a button (or what Enter does) has to have been there before a
 /// press counts as meant for it.
 const SETTLES: Duration = Duration::from_millis(400);
@@ -328,10 +422,8 @@ pub struct Board {
     header: Header,
     notice: Notice,
     footer: Footer,
-    /// Since when there is no daemon behind this.
-    lost: Cell<Option<f64>>,
-    /// When the last snapshot came.
-    heard: Cell<f64>,
+    /// Daemon liveness and quiet-period ping state.
+    live: Cell<Liveness>,
     /// You are moving with Tab, so Enter is the focused button's.
     tabbing: Cell<bool>,
     /// A rebuild took the focused button away: Enter is nobody's until you
@@ -398,9 +490,15 @@ impl Board {
         if !shot {
             // The daemon hears whether the drawer is open, again after it
             // comes back.
-            drawer.set_presence(Presence::new(|visible| {
-                let _ = tablet_core::protocol::request(&Request::BoardVisible { visible });
+            let tx = tx.clone();
+            drawer.set_presence(Presence::new(move |visible| {
+                let ok = tablet_core::protocol::request(&Request::BoardVisible { visible })
+                    .is_ok_and(|r| r.ok);
+                if visible && ok {
+                    let _ = tx.send_blocking(Msg::Alive);
+                }
             }));
+            drawer.enable_idle_exit(app, IDLE_EXIT, || true);
         }
         let d = Rc::new(Board {
             drawer,
@@ -412,8 +510,7 @@ impl Board {
             header,
             notice,
             footer,
-            lost: Cell::new(None),
-            heard: Cell::new(0.0),
+            live: Cell::new(Liveness::default()),
             tabbing: Cell::new(false),
             unfocused: Cell::new(false),
             again: RefCell::new(Again::default()),
@@ -475,15 +572,57 @@ impl Board {
             }
             Msg::Event(Event::Snapshot { snapshot }) => {
                 *self.snap.borrow_mut() = Some(*snapshot);
-                self.heard.set(tablet_core::now());
-                if self.lost.take().is_some() {
+                let mut l = self.live.get();
+                let recovered = l.heard_now(tablet_core::now());
+                self.live.set(l);
+                if recovered {
                     self.built.borrow_mut().clear();
                 }
                 if self.drawer.is_open() {
                     self.render();
                 }
             }
-            Msg::Up => self.drawer.reconnected(),
+            Msg::Up => {
+                let mut l = self.live.get();
+                l.reconnected();
+                self.live.set(l);
+                self.drawer.reconnected();
+            }
+            Msg::Alive => {
+                let mut l = self.live.get();
+                let recovered = l.heard_now(tablet_core::now());
+                self.live.set(l);
+                if recovered {
+                    self.built.borrow_mut().clear();
+                    if self.drawer.is_open() {
+                        self.render();
+                    }
+                }
+            }
+            Msg::Pong { seq, ok } => {
+                let mut l = self.live.get();
+                let outcome = l.finish_ping(seq, ok, tablet_core::now());
+                self.live.set(l);
+                match outcome {
+                    PingOutcome::Stale => {}
+                    PingOutcome::Alive { recovered } => {
+                        if recovered {
+                            self.built.borrow_mut().clear();
+                            if self.drawer.is_open() {
+                                self.render();
+                            }
+                        }
+                    }
+                    PingOutcome::Lost { changed } => {
+                        if changed {
+                            self.built.borrow_mut().clear();
+                            if self.drawer.is_open() {
+                                self.render();
+                            }
+                        }
+                    }
+                }
+            }
             Msg::Lost => self.lose(),
             Msg::Event(Event::Show { anchor, tab }) => self.show(anchor, tab),
             Msg::Event(Event::Toggle { anchor, tab }) => {
@@ -561,10 +700,10 @@ impl Board {
     /// There is no daemon behind this any more. What is shown stays, as what
     /// it is: the last there was.
     fn lose(self: &Rc<Self>) {
-        if self.lost.get().is_none() {
-            let at = self.heard.get();
-            self.lost
-                .set(Some(if at > 0.0 { at } else { tablet_core::now() }));
+        let mut l = self.live.get();
+        let changed = l.lose(tablet_core::now());
+        self.live.set(l);
+        if changed {
             self.built.borrow_mut().clear();
             if self.drawer.is_open() {
                 self.render();
@@ -587,7 +726,7 @@ impl Board {
                 )
             })
             .unwrap_or_default();
-        let offline = self.lost.get().map(|at| {
+        let offline = self.live.get().lost.map(|at| {
             format!(
                 "The Tablet daemon is not answering. This is from {}.",
                 when(at, tablet_core::now())
@@ -647,7 +786,7 @@ impl Board {
         let Some(s) = self.snap.borrow().clone() else {
             return glib::Propagation::Proceed;
         };
-        let live = self.lost.get().is_none();
+        let live = self.live.get().lost.is_none();
         match p.key {
             gdk::Key::Return | gdk::Key::KP_Enter => {
                 let on_button = self.tabbing.get()
@@ -792,6 +931,9 @@ impl Board {
                     }
                 }
             }
+            let mut l = me.live.get();
+            l.opened(tablet_core::now());
+            me.live.set(l);
             me.render();
         });
     }
@@ -799,12 +941,16 @@ impl Board {
     /// Every second while open: samples the tunnels' traffic, redraws the
     /// graphs and moves the clocks.
     fn tick(self: &Rc<Self>) {
-        if self.lost.get().is_none()
-            && self.heard.get() > 0.0
-            && tablet_core::now() - self.heard.get() > QUIET_FOR
-        {
-            self.lose();
-            return;
+        let mut l = self.live.get();
+        if let Some(seq) = l.begin_ping(tablet_core::now()) {
+            self.live.set(l);
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let ok =
+                    tablet_core::protocol::request_within(&Request::Ping, Duration::from_secs(5))
+                        .is_ok_and(|r| r.ok);
+                let _ = tx.send_blocking(Msg::Pong { seq, ok });
+            });
         }
         let devices: Vec<String> = self
             .snap
@@ -830,7 +976,7 @@ impl Board {
             a.queue_draw();
         }
         // The clocks stop with the daemon.
-        let now = self.lost.get().unwrap_or_else(tablet_core::now);
+        let now = self.live.get().lost.unwrap_or_else(tablet_core::now);
         for t in self.tickers.borrow().iter() {
             t.label.set_label(&(t.text)(now));
         }
@@ -890,7 +1036,7 @@ impl Board {
     }
 
     fn render_header(&self, s: &Snapshot) {
-        let ((status, plain), chip) = match self.lost.get() {
+        let ((status, plain), chip) = match self.live.get().lost {
             Some(_) => ((Status::Idle, false), "offline".to_string()),
             None => (lamp_status(&s.lamp), view::chip(s)),
         };
@@ -914,7 +1060,7 @@ impl Board {
         self.header.set_sub(&sub);
         // As a sentence that wraps: with a request waiting, the keys are
         // more than one line of the panel, and hints would cut each one.
-        let hints = match self.lost.get() {
+        let hints = match self.live.get().lost {
             Some(_) => vec![("1-4", "tabs"), ("Esc", "close")],
             None => view::hints(s),
         };
@@ -1020,7 +1166,7 @@ impl Board {
         let w = gtk::Button::with_label(&b.label);
         w.set_widget_name(name);
         w.set_focus_on_click(false);
-        w.set_sensitive(b.enabled && self.lost.get().is_none());
+        w.set_sensitive(b.enabled && self.live.get().lost.is_none());
         if b.primary {
             w.add_css_class("primary");
         }
@@ -1695,4 +1841,51 @@ fn signature(s: &Snapshot, tab: Tab) -> String {
         o.stats.clear();
     }
     format!("{tab:?}{}", serde_json::to_string(&s).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_reopen_resets_heard_without_flashing_offline() {
+        let mut l = Liveness::default();
+        assert!(!l.heard_now(100.0));
+        // Hidden for well past QUIET_FOR; opening resets heard so the first tick stays quiet.
+        l.opened(160.0);
+        assert!(l.lost.is_none());
+        assert!(l.begin_ping(161.0).is_none());
+        // Open and idle past QUIET_FOR: sends one Ping, not repeats.
+        let seq = l.begin_ping(160.0 + QUIET_FOR + 0.1).unwrap();
+        assert!(l.begin_ping(160.0 + QUIET_FOR + 1.0).is_none());
+        // Failed ping marks lost; subsequent Alive clears lost and resets heard.
+        assert_eq!(
+            l.finish_ping(seq, false, 185.0),
+            PingOutcome::Lost { changed: true }
+        );
+        assert_eq!(l.lost, Some(160.0));
+        // Opening while already known lost does not hide the offline state.
+        l.opened(190.0);
+        assert_eq!(l.lost, Some(160.0));
+        assert!(l.heard_now(195.0));
+        assert!(l.lost.is_none());
+        assert!(!l.pinging);
+        assert!(l.begin_ping(200.0).is_none());
+    }
+
+    #[test]
+    fn stale_failed_ping_is_ignored_after_reconnect_or_heard() {
+        let mut l = Liveness::default();
+        l.heard_now(100.0);
+
+        let old_seq = l.begin_ping(100.0 + QUIET_FOR + 1.0).unwrap();
+        l.reconnected();
+        assert_eq!(l.finish_ping(old_seq, false, 130.0), PingOutcome::Stale);
+        assert!(l.lost.is_none());
+
+        let old_seq = l.begin_ping(100.0 + QUIET_FOR + 2.0).unwrap();
+        assert!(!l.heard_now(131.0));
+        assert_eq!(l.finish_ping(old_seq, false, 135.0), PingOutcome::Stale);
+        assert!(l.lost.is_none());
+    }
 }

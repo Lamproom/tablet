@@ -380,7 +380,7 @@ argument of `doctor.terminal`, then runs the doctor again when it exits.
 `tablet bar` subscribes to the daemon and prints a waybar JSON line
 whenever it changes. If the daemon is not running it starts one (detached,
 in its own session), at most every 10 seconds, and meanwhile prints the off
-glyph with class `offline`. When nothing came for 15 seconds it asks the
+glyph with class `offline`. When nothing came for 60 seconds it asks the
 daemon whether it is there (`ping`), and prints the same when there is no
 answer in 5: a daemon that hangs knows nothing of the tunnel.
 

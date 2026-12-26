@@ -39,8 +39,8 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bar-anchor"
-version = "0.7.0"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.7.0#f4dcbc8ac2dc80006021b03ac6bf21bf4552cc73"
+version = "0.8.0"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.8.0#506e7e287c14120a561c941ae66a3c97b90834cf"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "tablet"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "tablet-board"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "tablet-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "bar-anchor",

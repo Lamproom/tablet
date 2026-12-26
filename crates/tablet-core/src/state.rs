@@ -357,6 +357,18 @@ impl Model {
         self.unread || self.unscanned || !self.sessions.is_empty()
     }
 
+    /// Time alone may change a profile's phase (grace, start, stopping,
+    /// lingering, or stray timers), even when no session is listed.
+    pub fn has_timers(&self) -> bool {
+        self.tracks.values().any(|t| {
+            t.start.is_some()
+                || t.stopping.is_some()
+                || t.strays.is_some()
+                || t.lingering.is_some()
+                || t.trying_since.is_some()
+        })
+    }
+
     /// The session that counts: one that is connected, else the newest.
     /// `before` are sessions a new start is replacing.
     fn session_of(&self, p: &Profile, before: &[String]) -> Option<&Session> {

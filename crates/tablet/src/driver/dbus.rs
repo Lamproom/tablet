@@ -1,23 +1,20 @@
 //! The system bus: openvpn3's session manager and systemd-resolved. zbus is
 //! async; every function here drives its call to the end on the calling
 //! thread (`zbus::block_on`) with a 5 second method timeout, so a service
-//! that hangs holds up only the thread that asked it. Signal streams are
-//! plain iterators ([`Signals`]) for the daemon's watcher threads.
+//! that hangs holds up only the thread that asked it. Signal handling runs
+//! on the driver's async watcher loop.
 //!
 //! The bus is the system bus, or whatever `DBUS_SYSTEM_BUS_ADDRESS` names
 //! (the end-to-end test runs a fake openvpn3 on a private bus).
 
 use anyhow::{Result, anyhow};
-use futures_core::Stream;
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
-use std::pin::Pin;
 use std::time::Duration;
 use tablet_core::checks::Dns;
 use tablet_core::openvpn::{BUS, IFACE, MANAGER_PATH, Props, Scan, Session, Value};
-use zbus::{Connection, DynamicType, MatchRule, Message, MessageStream, OwnedVariant, Variant};
+use zbus::{Connection, DynamicType, Message, OwnedVariant, Variant};
 
-const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+pub const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 pub const RESOLVED: &str = "org.freedesktop.resolve1";
 const RESOLVED_PATH: &str = "/org/freedesktop/resolve1";
 const RESOLVED_MANAGER: &str = "org.freedesktop.resolve1.Manager";
@@ -44,29 +41,6 @@ where
     B: serde::ser::Serialize + DynamicType,
 {
     zbus::block_on(conn.call_method(Some(bus), path, Some(iface), method, body))
-}
-
-/// The signals a match rule selects, as a blocking iterator. Ends when the
-/// connection does.
-pub struct Signals(MessageStream);
-
-impl Iterator for Signals {
-    type Item = zbus::Result<Message>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let stream = &mut self.0;
-        zbus::block_on(std::future::poll_fn(|cx| {
-            Pin::new(&mut *stream).poll_next(cx)
-        }))
-    }
-}
-
-pub fn signals(conn: &Connection, rule: MatchRule<'static>, queued: usize) -> Result<Signals> {
-    Ok(Signals(zbus::block_on(MessageStream::for_match_rule(
-        rule,
-        conn,
-        NonZeroUsize::new(queued),
-    ))?))
 }
 
 /// A D-Bus value as the parsers' [`Value`].
@@ -146,12 +120,28 @@ pub fn has_owner(conn: &Connection, name: &str) -> bool {
 /// openvpn3 is always called through its owner's unique name: a call to the
 /// well-known name of a service nobody runs makes the bus start it, and
 /// Tablet only starts openvpn3 when you connect.
-pub fn owner(conn: &Connection, name: &str) -> Result<Option<String>> {
-    match dbus_call(conn, "GetNameOwner", &(name,)) {
+/// Async version of [`owner`], for the signal watcher loop.
+pub async fn owner_async(conn: &Connection, name: &str) -> Result<Option<String>> {
+    match conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &(name,),
+        )
+        .await
+    {
         Ok(m) => Ok(Some(m.body().deserialize::<String>()?)),
-        Err(e) if no_owner(&e) => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => {
+            let e: anyhow::Error = e.into();
+            if no_owner(&e) { Ok(None) } else { Err(e) }
+        }
     }
+}
+
+pub fn owner(conn: &Connection, name: &str) -> Result<Option<String>> {
+    zbus::block_on(owner_async(conn, name))
 }
 
 /// zbus gives the bus's own errors as a type of its own or as a method error,
@@ -165,15 +155,66 @@ fn manager(conn: &Connection) -> Result<String> {
     owner(conn, BUS)?.ok_or_else(|| anyhow!("openvpn3's session manager is not running"))
 }
 
-fn get_session(conn: &Connection, manager: &str, path: &str) -> Result<Session> {
-    let reply = call(conn, manager, path, PROPERTIES, "GetAll", &(IFACE,))?;
+async fn get_session_async(conn: &Connection, manager: &str, path: &str) -> Result<Session> {
+    let reply = conn
+        .call_method(Some(manager), path, Some(PROPERTIES), "GetAll", &(IFACE,))
+        .await?;
     let map: HashMap<String, OwnedVariant> = reply.body().deserialize()?;
     Ok(Session::from_props(path, &props(&map)))
 }
 
+async fn collect_sessions<'a, F, Fut>(listed: &'a [String], mut fetch: F) -> Vec<Session>
+where
+    F: FnMut(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<Session>>,
+{
+    match listed {
+        [] => vec![],
+        [only] => match fetch(only).await {
+            Ok(s) => vec![s],
+            Err(e) => {
+                log!("tablet: reading {only}: {e:#}");
+                vec![]
+            }
+        },
+        many => {
+            let mut futs: Vec<_> = many
+                .iter()
+                .map(|path| (path.as_str(), Some(Box::pin(fetch(path)))))
+                .collect();
+            let mut out = vec![];
+            std::future::poll_fn(|cx| {
+                let mut pending = false;
+                for (path, slot) in &mut futs {
+                    let Some(fut) = slot.as_mut() else { continue };
+                    match fut.as_mut().poll(cx) {
+                        std::task::Poll::Ready(Ok(s)) => {
+                            out.push(s);
+                            *slot = None;
+                        }
+                        std::task::Poll::Ready(Err(e)) => {
+                            log!("tablet: reading {path}: {e:#}");
+                            *slot = None;
+                        }
+                        std::task::Poll::Pending => pending = true,
+                    }
+                }
+                if pending {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            })
+            .await;
+            out
+        }
+    }
+}
+
 /// One session, read whole.
 pub fn session(conn: &Connection, path: &str) -> Result<Session> {
-    get_session(conn, &manager(conn)?, path)
+    let manager = manager(conn)?;
+    zbus::block_on(get_session_async(conn, &manager, path))
 }
 
 /// Every session the session manager lists for this user, read whole.
@@ -194,27 +235,11 @@ pub fn sessions(conn: &Connection) -> Result<Option<Scan>> {
     )?;
     let paths: Vec<zbus::OwnedObjectPath> = reply.body().deserialize()?;
     let listed: Vec<String> = paths.into_iter().map(|p| p.to_string()).collect();
-    // At once, so a hung backend costs one timeout and not one each.
-    let sessions = std::thread::scope(|t| {
-        let reads: Vec<_> = listed
-            .iter()
-            .map(|path| {
-                let manager = &manager;
-                (path, t.spawn(move || get_session(conn, manager, path)))
-            })
-            .collect();
-        reads
-            .into_iter()
-            .filter_map(|(path, h)| match h.join() {
-                Ok(Ok(s)) => Some(s),
-                Ok(Err(e)) => {
-                    log!("tablet: reading {path}: {e:#}");
-                    None
-                }
-                Err(_) => None,
-            })
-            .collect()
-    });
+    // Run all GetAll calls concurrently on one async loop so a hung backend
+    // costs one timeout without spawning threads per session.
+    let sessions = zbus::block_on(collect_sessions(&listed, |path| {
+        get_session_async(conn, &manager, path)
+    }));
     Ok(Some(Scan { listed, sessions }))
 }
 
@@ -375,4 +400,49 @@ pub fn set_link_dns(
         .map_err(denied)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_session(path: &str) -> Session {
+        Session {
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn collect_sessions_handles_empty_single_and_many() {
+        let none = zbus::block_on(collect_sessions(&[], |p| async { Ok(fake_session(p)) }));
+        assert!(none.is_empty());
+
+        let one = vec!["/net/openvpn/v3/sessions/s1".to_string()];
+        let single = zbus::block_on(collect_sessions(&one, |p| async { Ok(fake_session(p)) }));
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].path, one[0]);
+
+        let many = vec![
+            "/net/openvpn/v3/sessions/s1".to_string(),
+            "/net/openvpn/v3/sessions/bad".to_string(),
+            "/net/openvpn/v3/sessions/s2".to_string(),
+        ];
+        let got = zbus::block_on(collect_sessions(&many, |p| {
+            let p = p.to_string();
+            async move {
+                if p.ends_with("/bad") {
+                    Err(anyhow!("slow backend"))
+                } else {
+                    Ok(fake_session(&p))
+                }
+            }
+        }));
+        let mut paths: Vec<_> = got.into_iter().map(|s| s.path).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec!["/net/openvpn/v3/sessions/s1", "/net/openvpn/v3/sessions/s2"]
+        );
+    }
 }

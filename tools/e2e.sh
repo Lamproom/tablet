@@ -553,7 +553,7 @@ expect "nothing starts openvpn3 just to ask it" '[[ ! -e $XDG_DATA_HOME/activate
 
 # A daemon that hangs is said to, soon, and can be ended.
 kill -STOP "$(daemon_pid)"
-within=30
+within=75
 expect "the bar does not repeat what a daemon that hangs said last" '[[ $(lamp) == offline ]]'
 within=8
 kill $barpid; wait $barpid 2> /dev/null || true
