@@ -19,11 +19,26 @@ use tablet_core::openvpn::{Scan, Session, Status};
 
 #[cfg(target_os = "linux")]
 pub mod dbus;
+#[cfg(target_os = "linux")]
+pub mod gantry;
 pub mod helper;
 pub mod interactive;
 pub mod management;
 #[cfg(target_os = "linux")]
+pub mod netlink;
+#[cfg(target_os = "linux")]
+pub mod networkd;
+#[cfg(target_os = "linux")]
+pub mod notify;
+#[cfg(target_os = "linux")]
 mod openvpn3;
+pub mod portal;
+#[cfg(target_os = "linux")]
+pub mod resolved;
+#[cfg(target_os = "linux")]
+pub mod wifi;
+#[cfg(target_os = "linux")]
+pub mod wireguard;
 
 /// Something the client told the driver.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -62,13 +77,14 @@ pub trait Driver: Send + Sync {
     /// What the system resolver has on a tunnel interface, or why that
     /// cannot be told.
     fn link_dns(&self, device: &str) -> Result<Dns>;
-    /// Sets a tunnel interface's resolvers and domains (with whether each is
-    /// routing-only), replacing what is there.
+    /// Sets a tunnel interface's resolvers, domains (with whether each is
+    /// routing-only), and optional `DefaultRoute` flag.
     fn set_link_dns(
         &self,
         device: &str,
         servers: &[IpAddr],
         domains: &[(String, bool)],
+        default_route: Option<bool>,
     ) -> Result<()>;
     /// Why programs here do not ask the system resolver, when they do not:
     /// what it has on a link then says nothing about where names go.

@@ -35,6 +35,10 @@ cat > "$TABLET_CONFIG_DIR/config.toml" <<EOF2
 start_timeout = 20
 opener = "$root/bin/opener"
 
+[network]
+gantry_push = false
+notify = false
+
 [[profile]]
 name = "work"
 ovpn = "$root/work.ovpn"
@@ -79,7 +83,7 @@ lamp() { tail -1 "$root/bar.out" | jq -r '.class[0]'; }
 
 "$tablet" bar > "$root/bar.out" &
 pids+=($!)
-expect "the bar starts the daemon" '[[ $(lamp) == off ]]'
+expect "the bar starts the daemon" '[[ $(lamp) =~ ^(off|lan-ok|wifi-ok)$ ]]'
 expect "the profile is off" '[[ $(phase) == off ]]'
 expect "doctor knows the driver" '"$tablet" doctor'
 

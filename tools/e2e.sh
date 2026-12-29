@@ -79,6 +79,10 @@ start_timeout = ${3:-300}
 [doctor]
 binaries = [${4:-}]
 
+[network]
+gantry_push = false
+notify = false
+
 [[profile]]
 name = "work"
 ovpn = "$root/work.ovpn"
@@ -160,8 +164,12 @@ rm -f "$XDG_DATA_HOME/activated"
 "$tablet" bar > "$root/bar.out" &
 pids+=($!)
 barpid=$!
-expect "the bar starts the daemon and shows a dim lamp" '[[ $(lamp) == off ]]'
+expect "the bar starts the daemon and shows an idle lamp" '[[ $(lamp) =~ ^(off|lan-ok|wifi-ok)$ ]]'
 expect "the profile is off" '[[ $(phase) == off ]]'
+expect "status --json includes network snapshot" '"$tablet" status --json | jq -e ".network.links and (.network.backend | type == \"string\")"'
+expect "map --json returns links and routes" '"$tablet" map --json | jq -e ".links and .routes"'
+expect "why --json returns diagnostic stages" '{ "$tablet" why wiki.corp.example.com --json || [[ $? == 75 ]]; } | jq -e ".stages and (.exit_code == 75)"'
+expect "wifi exits 0 cleanly with no Wi-Fi daemon" '[[ $(code "$tablet" wifi) == 0 ]]'
 
 # A tunnel that is off is not probed: its hosts' names would be looked up, and
 # the hosts called, outside of it.
@@ -285,7 +293,7 @@ expect "an edit through a link is noticed" '[[ $("$tablet" status --json | jq -r
 cp "$root/good.toml" "$root/dots/config.toml"
 expect "and its fix" '[[ $("$tablet" status --json | jq -r .config_error) == null ]]'
 run ack
-expect "ack puts the lamp out" '[[ $(phase) == off && $(lamp) == off ]]'
+expect "ack puts the lamp out" '[[ $(phase) == off && $(lamp) =~ ^(off|lan-ok|wifi-ok)$ ]]'
 
 # A disconnect we asked for is not a drop.
 run connect
@@ -507,7 +515,7 @@ needpid=$!
 expect "a request waits" '[[ $(lamp) == asking ]]'
 id=$("$tablet" status --json | jq ".asks[0].id")
 kill -9 $needpid; wait $needpid 2> /dev/null || true
-expect "and goes when its agent does" '[[ $(lamp) == off && $("$tablet" status --json | jq ".asks | length") == 0 ]]'
+expect "and goes when its agent does" '[[ $(lamp) =~ ^(off|lan-ok|wifi-ok)$ && $("$tablet" status --json | jq ".asks | length") == 0 ]]'
 ask_daemon "{\"cmd\":\"answer\",\"id\":$id,\"connect\":true}" | grep -q "no longer waiting" || fail "an old request was answered"
 ask_daemon "{\"cmd\":\"answer\",\"id\":$((id + 1)),\"connect\":false}" | grep -q "no longer waiting" || fail "a request was declined before it was made"
 expect "answering it connects nothing" '[[ $(phase) == off ]]'

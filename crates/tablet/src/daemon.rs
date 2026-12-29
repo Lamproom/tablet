@@ -38,8 +38,8 @@ const DOCTOR_EVERY: Duration = Duration::from_secs(60);
 /// History lines kept on disk.
 const HISTORY_KEEP: usize = 500;
 
-struct State {
-    m: Model,
+pub(crate) struct State {
+    pub(crate) m: Model,
     boards: Vec<Sub>,
     bars: Vec<Sub>,
     /// Whether a connected drawer reports itself visible on screen.
@@ -65,6 +65,8 @@ struct State {
     /// The desktop of whoever clicked last, for what is started on it: the
     /// daemon may have been started somewhere without one.
     desktop: BTreeMap<String, String>,
+    /// Full captive-portal redirect URL kept privately inside the daemon.
+    pub(crate) portal_url: Option<String>,
 }
 
 /// A `session-start` under way.
@@ -95,6 +97,7 @@ pub struct Daemon {
     state: Mutex<State>,
     cv: Condvar,
     driver: Box<dyn Driver>,
+    pub(crate) net: crate::daemon_net::NetHub,
     dirty: Mutex<Dirty>,
     dirty_cv: Condvar,
     /// The socket this daemon listens on, to notice that it is gone.
@@ -107,7 +110,7 @@ pub struct Daemon {
 type Shared = Arc<Daemon>;
 
 impl Daemon {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.beat();
         guard
@@ -292,6 +295,7 @@ fn same_snapshot(a: &Snapshot, b: &Snapshot) -> bool {
         && a.openvpn3 == b.openvpn3
         && a.unknown == b.unknown
         && a.config_error == b.config_error
+        && a.network == b.network
 }
 
 /// Clears board visibility tracking when no drawer remains connected.
@@ -341,7 +345,7 @@ fn reap_children(st: &mut State) {
 }
 
 /// Recomputes the snapshot and pushes whatever changed.
-fn refresh(d: &Shared, st: &mut State) {
+pub(crate) fn refresh(d: &Shared, st: &mut State) {
     // An upgrade waits for a start under way, and for what it ends first.
     if idle(st) && paths::exe_replaced() {
         retire(st);
@@ -357,6 +361,18 @@ fn carry_out(d: &Shared, st: &mut State, effects: Vec<Effect>) {
         match e {
             Effect::Bar(line) => {
                 broadcast(&mut st.bars, &line);
+                #[cfg(target_os = "linux")]
+                if st.m.cfg.network.gantry_push {
+                    crate::driver::gantry::push_async(line);
+                }
+            }
+            Effect::Notify(notice) => {
+                #[cfg(target_os = "linux")]
+                {
+                    crate::driver::notify::send_async(notice, st.desktop.clone());
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = notice;
             }
             Effect::History(h) => {
                 let _ = d.keep.send(Keep::History(h));
@@ -413,10 +429,22 @@ fn rescan(d: &Shared) {
     let read = d.lock().m.begin_read();
     match d.driver.sessions() {
         Ok(scan) => {
-            let scan = scan.map(|mut x| {
+            let mut scan = scan.map(|mut x| {
                 x.sessions = x.sessions.into_iter().map(|s| claimed(d, s)).collect();
                 x
             });
+            let (cfg, links) = {
+                let st = d.lock();
+                (st.m.cfg.clone(), st.m.network().links.clone())
+            };
+            let wg = crate::daemon_net::fold_wireguard(&cfg, &links);
+            if !wg.is_empty() {
+                let target = scan.get_or_insert_with(tablet_core::openvpn::Scan::default);
+                for s in wg {
+                    target.listed.push(s.path.clone());
+                    target.sessions.push(s);
+                }
+            }
             let mut st = d.lock();
             st.m.scan(read, scan, mono());
             refresh(d, &mut st);
@@ -458,6 +486,10 @@ impl Daemon {
     fn mark(&self, f: impl FnOnce(&mut Dirty)) {
         f(&mut self.dirty.lock().unwrap_or_else(|e| e.into_inner()));
         self.dirty_cv.notify_one();
+    }
+
+    pub(crate) fn mark_all(&self) {
+        self.mark(|q| q.all = true);
     }
 }
 
@@ -603,6 +635,10 @@ fn watcher(d: Shared) {
             }
             refresh(&d, &mut st);
             d.cv.notify_all();
+            drop(st);
+            crate::daemon_net::refresh_network(&d);
+            d.net.trigger_lan_check();
+            continue;
         }
         if tablet_core::transport::socket_id() != d.socket {
             let mut st = d.lock();
@@ -683,7 +719,7 @@ fn wait<'a>(d: &'a Shared, st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
 /// another meanwhile shares its answer, so one bad moment counts once. A
 /// tunnel that is not up is not checked: its names would be looked up, and
 /// its hosts called, outside of it. Call it on a helper thread.
-fn run_checks(d: &Shared, profile: &str) {
+pub(crate) fn run_checks(d: &Shared, profile: &str) {
     let (p, of, device, timeout, id) = {
         let mut st = d.lock();
         loop {
@@ -788,28 +824,50 @@ fn link_dns(d: &Shared, p: &tablet_core::config::Profile, device: &str, r: &mut 
         }
     };
     r.dns_missing = dns.missing(&p.dns, &p.zones);
-    if let Some((servers, domains)) = dns.plan(p) {
-        // What was refused once is refused again: not until the link, the
-        // profile or the daemon changes.
-        let attempt = format!("{device} {servers:?} {domains:?}");
-        let refused = d.lock().refused_dns.get(&p.name).cloned();
+    let want_dr = p.desired_default_route();
+    let dr_mismatch = p.apply_dns && want_dr.is_some() && dns.default_route != want_dr;
+    let real_plan = dns.plan(p);
+    let dr_only = real_plan.is_none() && dr_mismatch;
+    let plan = real_plan.or_else(|| dr_mismatch.then(|| dns.with(&[], &[])));
+    if let Some((servers, domains)) = plan {
+        // Keep DefaultRoute-only refusals under a separate key so an older polkit
+        // rule omitting set-default-route never blocks allowed DNS/zone changes.
+        let dr_key = format!("dr-only:{}", p.name);
+        let dr_attempt = format!("{device} dr={want_dr:?}");
+        let (key, attempt) = if dr_only {
+            (dr_key.clone(), dr_attempt.clone())
+        } else {
+            (p.name.clone(), format!("{device} {servers:?} {domains:?}"))
+        };
+        let refused = d.lock().refused_dns.get(&key).cloned();
         match refused.filter(|(a, _)| *a == attempt) {
-            Some((_, why)) => r.dns_error = Some(why),
-            None => match d.driver.set_link_dns(device, &servers, &domains) {
+            Some((_, why)) => {
+                if !dr_only {
+                    r.dns_error = Some(why);
+                }
+            }
+            None => match d.driver.set_link_dns(device, &servers, &domains, want_dr) {
                 Ok(()) => {
                     r.dns_applied = true;
                     if let Ok(after) = d.driver.link_dns(device) {
                         r.dns_missing = after.missing(&p.dns, &p.zones);
+                        if let Some(want) = want_dr
+                            && after.default_route != Some(want)
+                        {
+                            let why =
+                                "DefaultRoute could not be updated (check polkit rule)".into();
+                            d.lock().refused_dns.insert(dr_key, (dr_attempt, why));
+                        }
                         r.dns = Some(after);
                         return;
                     }
                 }
                 Err(e) => {
                     let why = format!("{e:#}");
-                    d.lock()
-                        .refused_dns
-                        .insert(p.name.clone(), (attempt, why.clone()));
-                    r.dns_error = Some(why);
+                    d.lock().refused_dns.insert(key, (attempt, why.clone()));
+                    if !dr_only {
+                        r.dns_error = Some(why);
+                    }
                 }
             },
         }
@@ -1217,7 +1275,33 @@ pub(crate) fn no_profile(cfg: &Config, name: &str) -> String {
 
 fn connect(d: &Shared, profile: Option<String>) -> Result<String> {
     let name = pick(&d.lock(), profile)?;
-    let phase = d.lock().m.phase(&name);
+    let (phase, wg) = {
+        let st = d.lock();
+        let wg =
+            st.m.cfg
+                .profile(&name)
+                .map(|p| p.wg.clone())
+                .unwrap_or_default();
+        (st.m.phase(&name), wg)
+    };
+    if !wg.is_empty() {
+        match phase {
+            Phase::Held => return Ok(format!("{name} is already connected")),
+            Phase::Stale | Phase::Failed | Phase::Dropped => return reconnect(d, Some(name)),
+            _ => {}
+        }
+        #[cfg(target_os = "linux")]
+        {
+            crate::driver::wireguard::up(&wg)?;
+            crate::daemon_net::refresh_network(d);
+            rescan(d);
+            return Ok(format!("connecting {name}"));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(anyhow!("WireGuard control is Linux only"));
+        }
+    }
     match phase {
         Phase::Held => return Ok(format!("{name} is already connected")),
         Phase::Starting | Phase::SignIn | Phase::Reconnecting => {
@@ -1289,7 +1373,31 @@ fn disconnect(d: &Shared, what: Ending) -> Result<String> {
     let mut errors = vec![];
     for (name, paths) in &by_profile {
         for p in paths {
-            if let Err(e) = d.driver.disconnect(p) {
+            let res = if p.starts_with("wg:") {
+                #[cfg(target_os = "linux")]
+                {
+                    let spec = {
+                        let st = d.lock();
+                        st.m.cfg
+                            .profile(name)
+                            .filter(|pr| pr.is_wg())
+                            .map(|pr| pr.wg.clone())
+                    };
+                    let target = spec.as_deref().unwrap_or(p);
+                    let r = crate::driver::wireguard::down(target);
+                    if r.is_ok() {
+                        crate::daemon_net::refresh_network(d);
+                    }
+                    r
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err(anyhow!("WireGuard control is Linux only"))
+                }
+            } else {
+                d.driver.disconnect(p)
+            };
+            if let Err(e) = res {
                 errors.push((Some(name.clone()), p.clone(), format!("{e:#}")));
             }
         }
@@ -1339,7 +1447,33 @@ fn short_config(config: &str) -> String {
 }
 
 fn reconnect(d: &Shared, profile: Option<String>) -> Result<String> {
-    let name = pick(&d.lock(), profile)?;
+    let (name, wg) = {
+        let st = d.lock();
+        let name = pick(&st, profile)?;
+        let wg =
+            st.m.cfg
+                .profile(&name)
+                .filter(|p| p.is_wg())
+                .map(|p| p.wg.clone());
+        (name, wg)
+    };
+    if let Some(wg) = wg {
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(e) = crate::driver::wireguard::down(&wg) {
+                log!("tablet: {name}: wireguard down before reconnect: {e:#}");
+            }
+            crate::driver::wireguard::up(&wg)?;
+            crate::daemon_net::refresh_network(d);
+            rescan(d);
+            return Ok(format!("reconnecting {name}"));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = wg;
+            return Err(anyhow!("WireGuard control is Linux only"));
+        }
+    }
     launch(d, &name, false)?;
     Ok(format!("reconnecting {name}"))
 }
@@ -1395,7 +1529,7 @@ fn ack(d: &Shared, profile: Option<String>) -> Result<String> {
 
 /// Runs a command detached on the desktop, with its URL or command as the
 /// last argument.
-fn open_with(d: &Shared, opener: &str, arg: &str) -> Result<()> {
+pub(crate) fn open_with(d: &Shared, opener: &str, arg: &str) -> Result<()> {
     let w = words(opener);
     let (program, args) = w.split_first().ok_or_else(|| anyhow!("no opener set"))?;
     let mut c = std::process::Command::new(program);
@@ -1827,10 +1961,64 @@ fn handle(d: Shared, stream: Stream, guard: Guard) {
             Request::Answer { id, connect } => result(answer(&d, id, connect)),
             Request::Doctor => {
                 examine(&d);
+                crate::daemon_net::refresh_network(&d);
                 snapshot_reply(&d)
             }
             Request::SignInByHand => result(sign_in_by_hand(&d)),
             Request::Repair => result(repair(&d)),
+            Request::WifiPower { enabled } => result(crate::daemon_net::wifi_power(&d, enabled)),
+            Request::WifiScan => {
+                if let Err(e) = crate::daemon_net::wifi_scan(&d) {
+                    Reply::err(format!("{e:#}"))
+                } else {
+                    snapshot_reply(&d)
+                }
+            }
+            Request::WifiConnect {
+                ssid,
+                passphrase,
+                security,
+                hidden,
+                auto_connect,
+            } => result(crate::daemon_net::wifi_connect(
+                &d,
+                ssid,
+                passphrase,
+                security,
+                hidden,
+                auto_connect,
+            )),
+            Request::WifiDisconnect => result(crate::daemon_net::wifi_disconnect(&d)),
+            Request::WifiForget { ssid } => result(crate::daemon_net::wifi_forget(&d, ssid)),
+            Request::WifiAutoConnect { ssid, enabled } => {
+                result(crate::daemon_net::wifi_auto_connect(&d, ssid, enabled))
+            }
+            Request::LinkRenew { device } => result(crate::daemon_net::link_renew(&d, device)),
+            Request::LinkReconfigure { device } => {
+                result(crate::daemon_net::link_reconfigure(&d, device))
+            }
+            Request::OpenPortal => result(crate::daemon_net::open_portal(&d)),
+            Request::CheckNetwork => {
+                crate::daemon_net::refresh_network(&d);
+                crate::daemon_net::run_lan_check(&d);
+                snapshot_reply(&d)
+            }
+            Request::Why { target } => {
+                let trace = crate::daemon_net::why_trace(&d, &target);
+                Reply {
+                    ok: true,
+                    trace: Some(Box::new(trace)),
+                    ..Default::default()
+                }
+            }
+            Request::RevealEgress => match crate::daemon_net::reveal_egress(&d) {
+                Ok(ip) => Reply {
+                    ok: true,
+                    egress_ip: Some(ip),
+                    ..Default::default()
+                },
+                Err(e) => Reply::err(format!("{e:#}")),
+            },
         };
         if !send_line(
             &mut writer,
@@ -1925,9 +2113,11 @@ pub fn run() -> Result<i32> {
             checking: HashMap::new(),
             checks: 0,
             desktop: BTreeMap::new(),
+            portal_url: None,
         }),
         cv: Condvar::new(),
         driver,
+        net: crate::daemon_net::NetHub::new(),
         dirty: Mutex::default(),
         dirty_cv: Condvar::new(),
         socket: tablet_core::transport::socket_id(),
@@ -1938,6 +2128,37 @@ pub fn run() -> Result<i32> {
     {
         let d2 = d.clone();
         d.driver.watch(Arc::new(move |sig| on_signal(&d2, sig)));
+    }
+    // Initial network snapshot bounded like openvpn3's scan so a hung D-Bus service cannot stall startup.
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d2 = d.clone();
+        std::thread::spawn(move || {
+            crate::daemon_net::refresh_network(&d2);
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(1));
+    }
+    d.net.start_watcher(d.clone());
+    {
+        let d2 = d.clone();
+        std::thread::Builder::new()
+            .name("lan-check".into())
+            .spawn(move || {
+                crate::daemon_net::run_lan_check(&d2);
+                loop {
+                    let every = d2.lock().m.cfg.checks.every;
+                    let wait = if every == 0 { 3600 } else { every.max(15) };
+                    let woken = d2.net.wait_lan_check(Duration::from_secs(wait));
+                    if woken {
+                        crate::daemon_net::run_lan_check(&d2);
+                    } else if every > 0 {
+                        crate::daemon_net::refresh_network(&d2);
+                        crate::daemon_net::run_lan_check(&d2);
+                    }
+                }
+            })
+            .ok();
     }
     // An openvpn3 that hangs must not keep anybody waiting for the daemon.
     {
@@ -2049,6 +2270,7 @@ mod tests {
             checking: HashMap::new(),
             checks: 0,
             desktop: BTreeMap::new(),
+            portal_url: None,
         }
     }
 

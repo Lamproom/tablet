@@ -284,6 +284,7 @@ impl Driver for Management {
         _device: &str,
         _servers: &[IpAddr],
         _domains: &[(String, bool)],
+        _default_route: Option<bool>,
     ) -> Result<()> {
         Err(anyhow!(
             "Tablet does not set the tunnel's DNS on {} yet",

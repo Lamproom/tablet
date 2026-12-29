@@ -16,7 +16,7 @@ use tablet_core::{now, paths};
 pub const VPN_DOWN: i32 = 75;
 
 const HELP: &str = "\
-tablet: the VPN lamp for waybar, around openvpn3
+tablet: the unified network and VPN lamp for waybar and Gantry
 
 Usage:
   tablet connect [profile] [--wait]
@@ -29,18 +29,22 @@ Usage:
   tablet signin [profile]           open the waiting sign-in page again
   tablet check [profile]            check now: probes, DNS and traffic (exit 75
                                     when a tunnel does not work)
-  tablet why <host|url>             which profile a host needs and whether it
-                                    is up (exit 75 when it is down)
+  tablet why <host|url> [--json]    6-stage trace: zone, DNS, addr, route, probe,
+                                    verdict (exit 75 when network/VPN is at fault)
+  tablet map [--json]               show interfaces, routes and split DNS scopes
+  tablet wifi [scan|connect <ssid>|disconnect|forget <ssid>|on|off]
+                                    manage Wi-Fi radio and networks
+  tablet portal                     open the waiting captive portal sign-in page
   tablet need [profile] [--reason <text>] [--timeout <secs>] -- <command>...
                                     run a command once the profile is
                                     connected, asking you on the bar first
                                     (exit 75 when it is not)
-  tablet status [--json]            every profile and session
+  tablet status [--json]            every profile, link, Wi-Fi and session
   tablet history [--count <n>]      what happened, newest first
-  tablet doctor [--repair]          check openvpn3, the config and the bar
+  tablet doctor [--repair]          check openvpn3, backends, DNS, polkit and bar
   tablet toggle [--tab <name>] [--center]
                                     open or close the drawer from the clicked icon
-                                    (a tab: now, checks, doctor or history)
+                                    (tab: now, wifi, map, checks, doctor, history)
   tablet show [--tab <name>] [--center]
                                     open the drawer
   tablet hide                       close the drawer
@@ -107,19 +111,23 @@ const SPECS: &[Spec] = &[
     spec(&["ack", "dismiss"], 1),
     spec(&["signin", "sign-in"], 1),
     spec(&["check"], 1),
-    spec(&["why"], 1),
+    with_flags(spec(&["why"], 1), &["--json"]),
+    with_flags(spec(&["map"], 0), &["--json"]),
+    spec(&["wifi"], 2),
+    spec(&["portal"], 0),
     with_flags(spec(&["status"], 0), &["--json"]),
     with_valued(spec(&["history"], 0), &["--count", "-n"]),
     with_flags(spec(&["doctor"], 0), &["--repair"]),
 ];
 
 /// The drawer's tabs, for `--tab`.
-const TABS: [&str; 4] = ["now", "checks", "doctor", "history"];
+const TABS: [&str; 6] = ["now", "wifi", "map", "checks", "doctor", "history"];
 
 /// A command line, checked against its [`Spec`].
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     positional: Option<String>,
+    second: Option<String>,
     flags: Vec<String>,
     values: Vec<(String, String)>,
     /// `--help` somewhere: say what the command does instead of doing it.
@@ -170,7 +178,9 @@ fn parse(spec: &Spec, args: &[String]) -> Result<Args, String> {
     if positional.len() > spec.takes {
         return Err(format!("unexpected argument `{}`", positional[spec.takes]));
     }
-    out.positional = positional.into_iter().next();
+    let mut it = positional.into_iter();
+    out.positional = it.next();
+    out.second = it.next();
     Ok(out)
 }
 
@@ -306,9 +316,12 @@ pub fn run(args: &[String]) -> Result<i32> {
         "signin" => self::command(Request::OpenSignIn { profile }),
         "check" => check(profile),
         "why" => match profile {
-            Some(target) => why(&target),
+            Some(target) => why(&target, a.flag("--json")),
             None => Ok(misused(name, "which host?")),
         },
+        "map" => map_cmd(a.flag("--json")),
+        "wifi" => wifi_cmd(profile.as_deref(), a.second.as_deref()),
+        "portal" => self::command(Request::OpenPortal),
         "status" => status(a.flag("--json")),
         "history" => {
             let count = match a.value("--count").or_else(|| a.value("-n")) {
@@ -943,12 +956,24 @@ fn check(profile: Option<String>) -> Result<i32> {
     Ok(if bad { VPN_DOWN } else { 0 })
 }
 
-fn why(target: &str) -> Result<i32> {
+fn why(target: &str, json: bool) -> Result<i32> {
     let (cfg, broken) = Config::load();
     if let Some(e) = broken {
         return Err(anyhow!(
             "the config is broken, so there is no telling which profile that needs: {e}"
         ));
+    }
+    let _ = ensure_daemon();
+    if let Ok(reply) = tablet_core::protocol::request(&Request::Why {
+        target: target.to_string(),
+    }) && let Some(trace) = reply.trace
+    {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&trace)?);
+        } else {
+            println!("{}", route::format_trace_text(&trace));
+        }
+        return Ok(trace.exit_code);
     }
     let host = route::host_of(target);
     match route::why(&cfg, target) {
@@ -963,7 +988,6 @@ fn why(target: &str) -> Result<i32> {
             Ok(0)
         }
         Route::Through { profiles, zone } => {
-            let _ = ensure_daemon();
             let Some(s) = snapshot() else {
                 println!(
                     "{host} needs {} (zone {zone}); the Tablet daemon did not answer.",
@@ -1009,9 +1033,215 @@ fn why(target: &str) -> Result<i32> {
     }
 }
 
+fn map_cmd(json: bool) -> Result<i32> {
+    ensure_daemon()?;
+    let Some(s) = snapshot() else {
+        return Err(anyhow!("the Tablet daemon did not answer"));
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&s.network)?);
+        return Ok(0);
+    }
+    let net = &s.network;
+    println!(
+        "backend: {}  online: {}  default: {}",
+        if net.backend.is_empty() {
+            "none"
+        } else {
+            &net.backend
+        },
+        if net.online { "yes" } else { "no" },
+        net.default_device.as_deref().unwrap_or("-")
+    );
+    println!("\nINTERFACES");
+    for l in &net.links {
+        let addr = l.primary_addr().unwrap_or("-");
+        let spd = l.speed_label().unwrap_or_default();
+        println!(
+            "  {:<10} {:<10} {:<14} {:<18} {} rx_drop={}",
+            l.name,
+            l.kind.label(),
+            l.oper.as_str(),
+            addr,
+            spd,
+            l.counters.rx_dropped
+        );
+    }
+    println!("\nROUTES");
+    for r in &net.routes {
+        let gw = r
+            .gateway
+            .as_deref()
+            .map(|g| format!("via {g}"))
+            .unwrap_or_else(|| "link".into());
+        println!(
+            "  {:<22} {:<18} dev {:<10} metric {}",
+            r.dst, gw, r.device, r.metric
+        );
+    }
+    println!("\nDNS ({})", net.resolver.mode);
+    for l in &net.resolver.links {
+        println!(
+            "  {:<10} servers=[{}] domains=[{}] default_route={}",
+            l.device,
+            l.servers.join(", "),
+            l.domains.join(" "),
+            l.default_route
+        );
+    }
+    Ok(0)
+}
+
+fn wifi_cmd(action: Option<&str>, arg: Option<&str>) -> Result<i32> {
+    ensure_daemon()?;
+    match action {
+        None => {
+            let Some(s) = snapshot() else {
+                return Err(anyhow!("the Tablet daemon did not answer"));
+            };
+            let w = &s.network.wifi;
+            if w.backend == "none" {
+                println!("no Wi-Fi backend running (install iwd or NetworkManager)");
+                return Ok(0);
+            }
+            println!(
+                "wi-fi: {} ({}) powered={}",
+                w.device.as_deref().unwrap_or("-"),
+                w.backend,
+                if w.powered { "on" } else { "off" }
+            );
+            for n in &w.networks {
+                println!(
+                    "  {} {:<24} {:>4} dBm  {:<7} {:<7}{}",
+                    if n.connected { "*" } else { " " },
+                    n.ssid,
+                    n.rssi_dbm,
+                    n.band,
+                    n.security.label(),
+                    if n.saved { " saved" } else { "" }
+                );
+            }
+            Ok(0)
+        }
+        Some("on") => command(Request::WifiPower { enabled: true }),
+        Some("off") => command(Request::WifiPower { enabled: false }),
+        Some("scan") => {
+            let r = tablet_core::protocol::request(&Request::WifiScan)?;
+            if let Some(e) = r.error {
+                return Err(anyhow!(e));
+            }
+            wifi_cmd(None, None)
+        }
+        Some("disconnect") => command(Request::WifiDisconnect),
+        Some("forget") => {
+            let Some(ssid) = arg else {
+                return Ok(misused("wifi", "forget <ssid>"));
+            };
+            command(Request::WifiForget {
+                ssid: ssid.to_string(),
+            })
+        }
+        Some("connect") => {
+            let Some(ssid) = arg else {
+                return Ok(misused("wifi", "connect <ssid>"));
+            };
+            // Optional passphrase read securely from stdin when piped or prompted with echo off, never argv.
+            let passphrase = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                let need_pw = snapshot().is_none_or(|s| {
+                    s.network
+                        .wifi
+                        .networks
+                        .iter()
+                        .find(|n| n.ssid == ssid)
+                        .is_none_or(|n| {
+                            !n.saved
+                                && !matches!(
+                                    n.security,
+                                    tablet_core::network::WifiSecurity::Open
+                                        | tablet_core::network::WifiSecurity::Enterprise
+                                )
+                        })
+                });
+                if need_pw {
+                    read_passphrase_tty(&format!("Passphrase for {ssid}: "))
+                } else {
+                    None
+                }
+            } else {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).ok();
+                let t = line.trim_end_matches(['\r', '\n']).to_string();
+                unsafe {
+                    for b in line.as_bytes_mut() {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                }
+                (!t.is_empty()).then(|| tablet_core::protocol::SecretString::new(t))
+            };
+            command(Request::WifiConnect {
+                ssid: ssid.to_string(),
+                passphrase,
+                security: None,
+                hidden: false,
+                auto_connect: true,
+            })
+        }
+        Some(other) => Ok(misused("wifi", &format!("unknown action `{other}`"))),
+    }
+}
+
+#[cfg(unix)]
+fn read_passphrase_tty(prompt: &str) -> Option<tablet_core::protocol::SecretString> {
+    use std::io::BufRead;
+    use std::os::unix::io::AsRawFd;
+    let stdin = std::io::stdin();
+    let fd = stdin.as_raw_fd();
+    let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut old) } != 0 {
+        return None;
+    }
+    struct Restore {
+        fd: libc::c_int,
+        old: libc::termios,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.old);
+            }
+        }
+    }
+    let mut noecho = old;
+    noecho.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &noecho) } != 0 {
+        return None;
+    }
+    let _restore = Restore { fd, old };
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    let ok = stdin.lock().read_line(&mut line).is_ok();
+    eprintln!();
+    if !ok {
+        return None;
+    }
+    let t = line.trim_end_matches(['\r', '\n']).to_string();
+    unsafe {
+        for b in line.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    (!t.is_empty()).then(|| tablet_core::protocol::SecretString::new(t))
+}
+
+#[cfg(not(unix))]
+fn read_passphrase_tty(_prompt: &str) -> Option<tablet_core::protocol::SecretString> {
+    None
+}
+
 /// What to say about a host that needs `p`, and the exit status: 75 when
 /// the VPN (or this machine's network) is why it would fail.
-fn verdict(host: &str, p: &ProfileView, offline: bool, t: f64) -> (String, i32) {
+pub(crate) fn verdict(host: &str, p: &ProfileView, offline: bool, t: f64) -> (String, i32) {
     use tablet_core::checks::Health;
     let name = &p.name;
     if offline && !p.usable {
@@ -1452,6 +1682,34 @@ fn doctor_client(cfg: &Config) -> bool {
         };
         failed |= ok == Some(false);
         report(ok, "polkit rule", text);
+        if std::path::Path::new(crate::daemon_net::UDEV_DNS_HOOK).exists() {
+            report(
+                None,
+                "udev dns hook",
+                "80-openvpn3-tun-dns.rules is present; safe to remove after verifying apply_dns on reconnect",
+            );
+        }
+    }
+    if let Ok(conn) = dbus::connect() {
+        let netd = crate::driver::networkd::active(&conn);
+        let wifi = crate::driver::wifi::detect(&conn, &cfg.network.backend);
+        report(
+            None,
+            "net backend",
+            &format!(
+                "networkd={} wifi={}",
+                if netd { "active" } else { "inactive" },
+                wifi.as_str()
+            ),
+        );
+        let res = crate::driver::resolved::summary(&conn);
+        if let Some(llmnr) = res.llmnr_global {
+            report(
+                (llmnr == "no").then_some(true),
+                "LLMNR",
+                &format!("global LLMNR={llmnr}"),
+            );
+        }
     }
     failed
 }
@@ -1577,6 +1835,14 @@ fn doctor(repair: bool) -> Result<i32> {
         ),
     }
     for p in &cfg.profiles {
+        if p.is_wg() {
+            report(
+                Some(true),
+                &format!("profile {}", p.name),
+                &format!("wg:{}", p.wg_device()),
+            );
+            continue;
+        }
         let path = p.ovpn_path();
         let ok = path.exists();
         failed |= !ok;

@@ -12,6 +12,7 @@ macro_rules! log {
 
 mod cli;
 mod daemon;
+mod daemon_net;
 mod driver;
 mod watch;
 

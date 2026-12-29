@@ -20,13 +20,18 @@ const RESOLVED_PATH: &str = "/org/freedesktop/resolve1";
 const RESOLVED_MANAGER: &str = "org.freedesktop.resolve1.Manager";
 const RESOLVED_LINK: &str = "org.freedesktop.resolve1.Link";
 
-/// A system-bus connection whose method calls give up after 5 seconds.
-pub fn connect() -> Result<Connection> {
+/// A system-bus connection with a custom method-call timeout.
+pub fn connect_timeout(timeout: Duration) -> Result<Connection> {
     Ok(zbus::block_on(
         zbus::connection::Builder::system()
-            .method_timeout(Duration::from_secs(5))
+            .method_timeout(timeout)
             .build(),
     )?)
+}
+
+/// A system-bus connection whose method calls give up after 5 seconds.
+pub fn connect() -> Result<Connection> {
+    connect_timeout(Duration::from_secs(5))
 }
 
 fn call<B>(

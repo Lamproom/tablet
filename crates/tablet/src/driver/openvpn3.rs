@@ -309,8 +309,9 @@ impl Driver for Openvpn3 {
         device: &str,
         servers: &[IpAddr],
         domains: &[(String, bool)],
+        default_route: Option<bool>,
     ) -> Result<()> {
-        dbus::set_link_dns(&self.conn, device, servers, domains)
+        super::resolved::set_link_dns_full(&self.conn, device, servers, domains, default_route)
     }
 
     fn resolver_unused(&self) -> Option<String> {
