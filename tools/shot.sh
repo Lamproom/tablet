@@ -12,6 +12,7 @@
 #   TABLET_CONFIG     tablet config.toml fixture
 #   PALETTE_CSS       bar-anchor palette.css override (e.g. Paper light theme)
 #   BAR_ANCHOR_CONFIG bar-anchor config.toml (e.g. scale = "default" or "large")
+#   BAR_ANCHOR_STYLE  bar-anchor style.css override (e.g. font-family)
 set -euo pipefail
 out=$(realpath -m "$1"); snap=$(realpath "$2"); tab=${3:-now}
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,6 +25,7 @@ chmod 700 "$root/rt"
 [[ -z ${TABLET_CONFIG:-} ]] || cp "$TABLET_CONFIG" "$root/tablet/config.toml"
 [[ -z ${PALETTE_CSS:-} ]] || cp "$PALETTE_CSS" "$root/state/lamproom/palette.css"
 [[ -z ${BAR_ANCHOR_CONFIG:-} ]] || cp "$BAR_ANCHOR_CONFIG" "$root/config/bar-anchor/config.toml"
+[[ -z ${BAR_ANCHOR_STYLE:-} ]] || cp "$BAR_ANCHOR_STYLE" "$root/config/bar-anchor/style.css"
 export XDG_RUNTIME_DIR=$root/rt XDG_CONFIG_HOME=$root/config XDG_STATE_HOME=$root/state
 export TABLET_RUNTIME_DIR=$root/rt/tablet TABLET_CONFIG_DIR=$root/tablet TABLET_STATE_DIR=$root/state
 env -u WAYLAND_DISPLAY -u DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE gtk4-broadwayd --unixsocket "$root/rt/http.sock" :9 > /dev/null 2>&1 &
