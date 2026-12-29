@@ -392,14 +392,20 @@ The lamp, most urgent first:
 | `signin` | A profile waits on a sign-in | `icon_off sign in` |
 | `failed` | A profile failed | `icon_off failed` |
 | `dropped` | A profile dropped | `icon_off dropped` |
+| `portal` | Captive portal sign-in required | `icon_off portal` |
+| `down` | No default route (after being online) and no held profile | `icon_off down` |
 | `broken` | openvpn3 is broken and nothing is held | `icon_broken rebuild` |
 | `stale` | A profile is stale | `icon_off stale` |
 | `connecting` | A profile is starting or reconnecting | `icon_off …` |
 | `degraded` | A held profile's checks find fault with it | `icon_on` and `probes`, `route`, `dns` or `offline` |
+| `degraded` | A LAN probe failed | `icon_off lan` |
 | `offline` | Nobody could read openvpn3's sessions yet (connecting is refused meanwhile) | `icon_off` |
 | `degraded` | The config cannot be used | `config` |
 | `held` | A held profile's health is good | `icon_on` |
 | `unchecked` | A profile is held with nothing to prove it works (yet), or a session without a profile is connected | `icon_on` |
+| `degraded` | An Ethernet link negotiated below shared advertised max speed | `icon_off link` |
+| `wifi-ok` | Wi-Fi online with no VPN held | `icon_off` |
+| `lan-ok` | Ethernet online with no VPN held | `icon_off` |
 | `off` | Otherwise | `icon_off` |
 
 With `bar.words = false` only the glyph shows. The class is the lamp, then
@@ -589,7 +595,17 @@ The snapshot (`tablet status --json`) is `version`, `now`, `lamp`, `word`,
 `connected_at`, `reason`, `session`, `checks`, `health`, `usable`,
 `silent_for`, `signin_page` and `busy`), `others` (sessions without a profile), `asks`, `doctor`,
 `history` (newest first, at most 40), `openvpn3` (the session manager is
-running), `unknown` (no scan has worked yet) and `config_error`. Times are Unix seconds.
+running), `unknown` (no scan has worked yet), `config_error` and `network`
+(`backend`, `online`, `seen_online`, `default_device`, `default_gateway`,
+`links`, `routes`, `resolver`, `wifi`, `lan`, `portal_page`,
+`egress_configured`, `udev_dns_hook`). Times are Unix seconds.
+`BarLine` additionally carries optional `percentage` (Wi-Fi signal 0..=100) and
+`aspect` (`eth`, `wifi`, `vpn-eth`, `vpn-wifi`, `portal`, `down`, `off`) for
+Gantry's native Cairo instrument.
+New socket requests cover `wifi_power`, `wifi_scan`, `wifi_connect`,
+`wifi_disconnect`, `wifi_forget`, `wifi_auto_connect`, `link_renew`,
+`link_reconfigure`, `open_portal`, `check_network`, `why` (returns `trace`),
+and `reveal_egress` (returns `egress_ip` on demand, never cached or logged).
 
 A snapshot is for anyone who may read it: it never holds a sign-in page's
 address (only the daemon has it, and opens it), and the server's name,
@@ -605,11 +621,13 @@ separators or marks that turn text around where it comes in.
 | Key | Default | Meaning |
 |---|---|---|
 | `profile[].name` | required | A short name without spaces |
-| `profile[].ovpn` | required | The `.ovpn` file for `session-start --config`; one profile's only |
+| `profile[].ovpn` | `""` | The `.ovpn` file for `session-start --config`; one profile's only (set `ovpn` or `wg`, not both) |
+| `profile[].wg` | `""` | Optional WireGuard interface name (`wg0`) or config path instead of `ovpn` (must not start with `-`) |
 | `profile[].default` | `false` | The profile commands mean when none is named; else the first |
 | `profile[].dns` | `[]` | Resolvers the tunnel's link should have (IP addresses) |
 | `profile[].zones` | `[]` | Domains that resolve through the tunnel (`~.` for everything); also what `why` matches |
 | `profile[].apply_dns` | `false` | Add `dns` and `zones` to the link when they are missing |
+| `profile[].default_route` | auto | Optional `SetLinkDefaultRoute` override when `apply_dns = true` (`false` for split zones unless overridden) |
 | `profile[].probes` | `[]` | `host:port` (443 when left out) that must answer through the tunnel |
 | `profile[].outside[]` | `[]` | `{ host, note }`: names that never go through it (`*.suffix` allowed) |
 | `bar.icon_on` | `"\U000F0318"` | Glyph while held |
@@ -632,6 +650,13 @@ separators or marks that turn text around where it comes in.
 | `drawer.gap` | `8` | Gap between the bar and the panel |
 | `drawer.addresses` | `false` | Show the server's name, address and port, in the drawer and the CLI |
 | `theme.font` | none | The drawer's font family |
+| `network.backend` | `"auto"` | `auto`, `networkd`, `networkmanager` or `netlink` |
+| `network.lan_probes` | `[]` | `host:port` targets checked on the active local link |
+| `network.portal_url` | `""` | Optional HTTP 204 endpoint for captive-portal detection |
+| `network.egress_url` | `""` | Optional HTTP/HTTPS endpoint queried only when clicking Reveal |
+| `network.notify` | `true` | Send desktop notifications on link/portal/stale/dropped/ask transitions |
+| `network.gantry_push` | `true` | Push bar frames directly to Gantry's `lamps.sock` when present |
+| `network.peer[]` | `[]` | `{ name, host, note }`: named LAN peers for `tablet why` and the Map view |
 
 Unknown keys, duplicate or empty profile names, two profiles with one
 `.ovpn`, more than one default, probes that are not `host:port`, zones that
@@ -653,8 +678,9 @@ renames on save does.
 | <kbd>n</kbd> | Not now, for the waiting request |
 | <kbd>r</kbd> | Reconnect the profile the lamp is about; one that is up or on its way takes a second press |
 | <kbd>k</kbd> | Check now |
+| <kbd>w</kbd> | Jump to the Wi-Fi tab |
 | <kbd>Tab</kbd>, <kbd>Shift</kbd>+<kbd>Tab</kbd> | Next and previous tab |
-| <kbd>1</kbd> to <kbd>4</kbd> | Now, Checks, Doctor, History |
+| <kbd>1</kbd> to <kbd>6</kbd> | Now, Wi-Fi, Map, Checks, Doctor, History |
 | Arrows | Move among the buttons; Enter is then the focused one's, and nobody's once that is gone |
 | <kbd>Esc</kbd> | Close |
 

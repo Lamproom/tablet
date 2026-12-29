@@ -15,14 +15,14 @@
 <!-- /docs -->
 
 <p align="center">
-  <b>A VPN lamp in your bar that only says connected when the tunnel actually works.</b><br>
-  openvpn3 sessions followed over D-Bus, probes that catch a tunnel gone stale,<br>
-  a drawer that says why, and a way for your agents to ask for the VPN instead of guessing.
+  <b>A unified network and VPN control plane in your bar that only says connected when probes actually answer.</b><br>
+  Ethernet, Wi-Fi (<code>iwd</code> and <code>NetworkManager</code>), openvpn3 and WireGuard tunnels,<br>
+  live interface/route/DNS mapping, captive-portal checks, and 6-stage <code>tablet why</code> traces for agents.
 </p>
 
 <p align="center">
   <a href="https://github.com/Lamproom/tablet/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/tablet?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.4)-ebcb8b" alt="Early, version 0.4">
+  <img src="https://img.shields.io/badge/status-early%20(0.5)-ebcb8b" alt="Early, version 0.5">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -81,6 +81,22 @@ That script is what Tablet replaces.
   runs the command once `work` is connected, and while it is not, the lamp
   turns amber and the drawer shows the request with Connect and Not now.
   Nothing connects until you click.
+- **Physical links, Wi-Fi, and captive portals.** Netlink (`rtnetlink`) watches
+  Ethernet and Wi-Fi links, addresses, routes, negotiated PHY speed/duplex, and
+  drop counters with zero polling stalls. Wi-Fi works with both `iwd` (for
+  `systemd-networkd` hosts) and `NetworkManager` without activating inactive
+  services, passing passphrases straight to the backend Agent in memory without
+  logging or persisting them. Optional HTTP 204 captive-portal checks keep
+  redirect URLs private inside the daemon and expose `Open portal sign-in`.
+- **WireGuard alongside openvpn3.** A profile can specify `wg = "wg0"` (or a
+  config path) instead of `ovpn` to get the same probes, DNS checks, `why`, and
+  `need` workflow.
+- **Gantry native instrument and notifications.** Tablet emits carrier `aspect`
+  and Wi-Fi signal `percentage` fields and pushes frames directly to Gantry's
+  `lamps.sock` when present (still streaming JSON lines to Waybar via
+  `tablet bar`). Trouble transitions (`link_down`, `link_degraded`, `portal`,
+  `stale`, `dropped`, waiting agent requests) notify over
+  `org.freedesktop.Notifications`.
 - **It opens from the icon you clicked.** The drawer springs out of the bar
   on whichever monitor you clicked, with the same anchoring code as the other
   lamps, and looks and behaves like every other drawer of the suite (their
@@ -90,23 +106,28 @@ That script is what Tablet replaces.
 
 ## What's in the drawer
 
-**Now** has a card per profile, trouble first: how long it has been held (or
-stale, or since when it is down, and why), the tunnel's interface, a graph of
-the last minute of traffic, how many probes answered, and the buttons that
-fit the state: Connect, Disconnect, Reconnect, Check now, Open sign-in,
-Dismiss. An agent's request sits above the tabs with its command, directory
-and its own (unverified) reason. **Checks** lists each probe with its time or its error,
-the resolvers and domains on the tunnel's link, and openvpn3's counters
-(bytes in and out, keepalive timeouts, reconnects, refused sign-ins).
-**Doctor** is openvpn3's health and the setup. **History** is what happened,
-newest first, kept in `~/.local/state/tablet/history.jsonl`.
+**Now** shows any active captive-portal banner first, then a card per VPN
+profile (trouble first: how long held/stale/down and why, interface, live traffic
+graph, probe count, action buttons), followed by Ethernet and Wi-Fi link cards
+and the non-VPN default-egress strip. An agent's request sits above the tabs
+with its command, directory and unverified reason. **Wi-Fi** provides the radio
+toggle, scan trigger, search filter, signal/band/security rows, hidden network
+form, and inline `PasswordEntry` wiped immediately on submit. **Map** renders a
+live Cairo topology graph colored from `bar-anchor`'s active palette, an
+on-demand `Reveal` strip for public egress IP, outside-rule notes, and the
+resolver/route table. **Checks** lists LAN/portal probes, PHY link counters,
+each VPN probe with its time or error, link resolvers and domains, and
+openvpn3's counters. **Doctor** reports openvpn3's health, network stack
+backends, LLMNR, polkit rule, and any overlapping legacy udev DNS hook.
+**History** is what happened, newest first, kept in
+`~/.local/state/tablet/history.jsonl`.
 
 <kbd>Enter</kbd> presses the panel's primary button when there is one (accept
 a waiting request, connect, reconnect what is in trouble, open a sign-in
 page) and never ends a tunnel that works, <kbd>r</kbd> reconnects (twice for
-a tunnel that works), <kbd>k</kbd> checks now,
+a tunnel that works), <kbd>k</kbd> checks now, <kbd>w</kbd> jumps to Wi-Fi,
 <kbd>Tab</kbd>, <kbd>Shift</kbd>+<kbd>Tab</kbd> and <kbd>1</kbd> to
-<kbd>4</kbd> switch tabs, the arrows move among the buttons (then
+<kbd>6</kbd> switch tabs, the arrows move among the buttons (then
 <kbd>Enter</kbd> presses the focused one), and <kbd>Esc</kbd> or a click
 outside closes it (on Hyprland 0.55 or newer with its Lua config, the click
 still lands where you aimed it). A key that is held down counts once, and a
@@ -124,7 +145,7 @@ tablet doctor
 
 The polkit rule below is at `/usr/share/doc/lamproom-tablet-bin/polkit/50-tablet.rules`.
 
-Tablet is at 0.4. It runs on Linux with Wayland and drives
+Tablet is at 0.5. It runs on Linux with Wayland and drives
 [openvpn3-linux](https://github.com/OpenVPN/openvpn3-linux) (the client for
 OpenVPN's Access Server and CloudConnexa; on Arch it is the `openvpn3` AUR
 package). Under Hyprland the drawer opens at the icon you clicked; under sway
@@ -161,10 +182,10 @@ To upgrade, install the new binaries the same way. The running daemon,
 drawer and bar module notice that their binary was replaced and switch to the
 new one on the next event; `tablet restart` does it at once.
 
-To let Tablet set a tunnel's DNS (`apply_dns`), install the polkit rule. It
-lets members of `wheel` set the DNS servers and domains of a link (any link,
-not only the tunnel's) through systemd-resolved without a password, the same
-calls `resolvectl` makes:
+To let Tablet set a tunnel's DNS (`apply_dns`), set `DefaultRoute`, or trigger
+explicit `systemd-networkd` DHCP renewals from the drawer, install
+the polkit rule. It lets active local members of `wheel` make those exact
+calls without a password:
 
 ```sh
 sudo install -Dm644 packaging/polkit/50-tablet.rules /etc/polkit-1/rules.d/50-tablet.rules
@@ -193,22 +214,24 @@ lists and reload waybar (`pkill -SIGUSR2 waybar`). A click opens the drawer,
 which has the buttons that fit the state; the click itself never connects or
 disconnects anything. A right-click opens it on the Checks tab and a
 middle-click checks now. The module's classes are the lamp's state: `off`,
-`held` (a probe answered through it), `unchecked` (connected, with nothing to
-prove it works), `degraded` (connected, but some probes fail, or answer
-without going through the tunnel, or it has no interface, or the DNS is
-missing something, or there is no network; or the config is broken),
-`connecting`, `signin`, `asking`,
-`stale`, `failed`, `dropped`, `broken` (openvpn3 cannot start) and `offline`
-(no daemon), plus `pulse` while it waits on something:
+`lan-ok` (Ethernet online, no VPN), `wifi-ok` (Wi-Fi online, no VPN),
+`held` (a probe answered through a VPN), `unchecked` (VPN connected, nothing to
+prove it works), `degraded` (some probes fail, DNS is missing something, a LAN
+probe failed, an Ethernet link negotiated below max speed, or the config is
+broken), `portal` (captive portal sign-in required), `down` (no default route),
+`connecting`, `signin`, `asking`, `stale`, `failed`, `dropped`, `broken`
+(openvpn3 cannot start) and `offline` (no daemon), plus `pulse` while it waits
+on something:
 
 ```css
 #custom-tablet.off, #custom-tablet.offline { color: #616e88; }
+#custom-tablet.lan-ok, #custom-tablet.wifi-ok { color: #a3be8c; }
 #custom-tablet.unchecked { color: #c5c8c6; }
 #custom-tablet.held { color: #88c0d0; }
 #custom-tablet.degraded, #custom-tablet.connecting,
 #custom-tablet.signin, #custom-tablet.asking { color: #ebcb8b; }
-#custom-tablet.stale { color: #d08770; }
-#custom-tablet.failed, #custom-tablet.dropped, #custom-tablet.broken { color: #bf616a; }
+#custom-tablet.stale, #custom-tablet.portal { color: #d08770; }
+#custom-tablet.failed, #custom-tablet.dropped, #custom-tablet.broken, #custom-tablet.down { color: #bf616a; }
 #custom-tablet.pulse { animation: tablet-pulse 1.2s ease-in-out infinite alternate; }
 @keyframes tablet-pulse { to { opacity: 0.45; } }
 ```
@@ -253,6 +276,19 @@ grace = 90    # seconds connecting or reconnecting before it has failed
 # What `tablet doctor --repair` and the drawer's Repair button run.
 repair = "paru -S --rebuild openvpn3"
 terminal = "kitty --hold sh -c"
+
+[network]
+backend = "auto" # auto, networkd, networkmanager, or netlink
+lan_probes = ["192.0.2.1:53", "nas.lan:22"]
+portal_url = ""
+egress_url = ""
+notify = true
+gantry_push = true
+
+[[network.peer]]
+name = "nas"
+host = "192.0.2.50"
+note = "file server"
 ```
 
 A session is matched to a profile by the file it was started from, so one
@@ -306,12 +342,16 @@ tablet reconnect [profile] [--wait]
 tablet ack [profile]              dismiss a dropped or failed profile
 tablet signin [profile]           open the waiting sign-in page again
 tablet check [profile]            check now
-tablet why <host|url>             which profile a host needs and whether it is up
+tablet why <host|url> [--json]    6-stage trace: match, DNS, addr, route, probe, verdict
+tablet map [--json]               interfaces, PHY speeds, routes and split DNS scopes
+tablet wifi [scan|connect <ssid>|disconnect|forget <ssid>|on|off]
+                                  manage Wi-Fi radio and networks
+tablet portal                     open the waiting captive portal sign-in page
 tablet need [profile] [--reason <text>] [--timeout <secs>] -- <command>...
-tablet status [--json]            every profile and session
+tablet status [--json]            every profile, link, Wi-Fi and session
 tablet history [--count <n>]      what happened, newest first
-tablet doctor [--repair]          check openvpn3, the config and the bar
-tablet toggle | show | hide       the drawer (--tab checks opens it there)
+tablet doctor [--repair]          check openvpn3, backends, DNS, polkit and bar
+tablet toggle | show | hide       the drawer (--tab now|wifi|map|checks|doctor|history)
 tablet bar                        the waybar module
 tablet daemon | restart [--force]
 ```

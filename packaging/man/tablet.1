@@ -69,15 +69,21 @@ Also
 Check now and print each probe, the DNS and the traffic counters.
 Exits 75 when a tunnel does not work, or nothing is connected.
 .TP
-.BI why " host\fR|\fPurl"
-Say which profile a host needs (by the profiles'
-.B zones
-and
-.B outside
-lists) and whether it is up.
-A connected one is checked on the spot.
-Exits 75 when the VPN, or this machine's network, is why the host would
-fail, so an agent can tell a dropped tunnel from a broken service.
+.BI why " host\fR|\fPurl \fR[\fP\-\-json\fR]\fP"
+Run a 6\-stage diagnostic trace showing zone/peer match, DNS resolver scope,
+resolved address, kernel route/interface, captive portal status and live probe.
+Exits 75 when the VPN or local network is why the host would fail.
+.TP
+.BR map " [" \-\-json ]
+Print active interfaces, PHY speeds and drop counters, kernel routes and
+systemd\-resolved split DNS scopes.
+.TP
+.BI wifi " \fR[\fPscan\fR|\fPconnect ssid\fR|\fPdisconnect\fR|\fPforget ssid\fR|\fPon\fR|\fPoff\fR]\fP"
+Inspect or control the Wi\-Fi radio and networks via iwd or NetworkManager.
+Passphrases are read from stdin when piped and never passed in argv or logged.
+.TP
+.B portal
+Open the waiting captive portal sign\-in page kept inside the daemon.
 .TP
 .BI need " \fR[\fPprofile\fR] [\fP\-\-reason text\fR] [\fP\-\-timeout secs\fR]\fP \-\- command\fR...\fP"
 Run a command once the profile is connected and its checks pass.
@@ -118,7 +124,7 @@ run
 Open or close the drawer from the clicked icon (for
 .BR on\-click ),
 on a tab:
-.BR now ", " checks ", " doctor " or " history .
+.BR now ", " wifi ", " map ", " checks ", " doctor " or " history .
 Without one it opens on what needs you.
 Also
 .BR flip ,

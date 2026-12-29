@@ -6,6 +6,8 @@
 [[profile]]
 name = "work"
 ovpn = "~/work.ovpn"
+# Optional WireGuard interface (`wg0`) instead of `ovpn`.
+wg = ""
 # The profile `tablet connect` and the like mean when none is named. Without
 # one, the first.
 default = false
@@ -55,3 +57,17 @@ addresses = false
 # font = "PragmataPro"   # the drawer's font family
 # from and accent are still read but ignored: colors are bar-anchor's palette,
 # restyled in ~/.config/bar-anchor/style.css or ~/.config/tablet/style.css.
+
+[network]
+backend = "auto"         # auto, networkd, networkmanager, or netlink
+lan_probes = []          # e.g. ["192.0.2.1:53", "nas.lan:22"]
+portal_url = ""          # optional HTTP 204 endpoint for captive-portal detection
+egress_url = ""          # optional endpoint queried only when clicking Reveal
+notify = true            # send desktop alerts on portal, link drop, stale, or asking
+gantry_push = true       # push frames directly to Gantry's lamps.sock when present
+
+# Optional named LAN peers used by `tablet why` and the Map view:
+# [[network.peer]]
+# name = "nas"
+# host = "192.0.2.50"
+# note = "file server"

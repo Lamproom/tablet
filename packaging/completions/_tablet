@@ -18,6 +18,9 @@ _tablet() {
         'signin:open the waiting sign-in page again'
         'check:check now: probes, DNS and traffic'
         'why:which profile a host needs and whether it is up'
+        'map:show interfaces, routes and split DNS scopes'
+        'wifi:manage Wi-Fi radio and networks'
+        'portal:open the waiting captive portal sign-in page'
         'need:run a command once the profile is connected'
         'status:every profile and session'
         'history:what happened, newest first'
@@ -43,8 +46,10 @@ _tablet() {
         connect|reconnect) _arguments '--wait[until it works or fails]' '1:profile:_tablet_profiles' ;;
         ack|signin|check) _arguments '1:profile:_tablet_profiles' ;;
         disconnect) _arguments '--all[every session]' '1:profile:_tablet_profiles' ;;
+        why|map) _arguments '--json[print as JSON]' ;;
+        wifi) _arguments '1:action:(scan connect disconnect forget on off)' ;;
         need) _arguments '--reason[why the agent needs it]:text' '--timeout[seconds to wait for you]:seconds' '1:profile:_tablet_profiles' ;;
-        toggle|show) _arguments '--tab[the tab to open on]:tab:(now checks doctor history)' '--center[open centered]' ;;
+        toggle|show) _arguments '--tab[the tab to open on]:tab:(now wifi map checks doctor history)' '--center[open centered]' ;;
         status) _arguments '--json[print the snapshot as JSON]' ;;
         history) _arguments '--count[how many entries]:count' ;;
         restart) _arguments '--force[end a daemon that does not answer]' ;;

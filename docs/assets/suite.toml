@@ -8,9 +8,9 @@ language = "Rust"
 # Its lamp in Gantry's suite layout.
 module = "custom/tablet"
 # "Tablet for <purpose>" in the README's list of the suite.
-purpose = "the work VPN"
+purpose = "networking and the work VPN"
 # The "In the bar" cell of the suite table.
-lamp = "Frost only while the VPN's probes answer through it"
+lamp = "Green on LAN/Wi-Fi, frost when VPN probes answer, amber/orange/red on trouble"
 # Scripts and programs it replaced. dot-files' build fails if a doc still
 # mentions one outside a sentence that says it was replaced.
 retired = [

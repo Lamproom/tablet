@@ -5,7 +5,7 @@ function __tablet_profiles
     string match -r -g '^\s*name\s*=\s*"([^"]*)"' < $dir/config.toml 2>/dev/null
 end
 
-set -l commands connect disconnect reconnect ack signin check why need status history doctor toggle show hide bar daemon restart help
+set -l commands connect disconnect reconnect ack signin check why map wifi portal need status history doctor toggle show hide bar daemon restart help
 complete -c tablet -f
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -l version -d 'print the version'
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a connect -d 'start a session (no profile: the default one)'
@@ -15,6 +15,9 @@ complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a ack -d 'dis
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a signin -d 'open the waiting sign-in page again'
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a check -d 'check now: probes, DNS and traffic'
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a why -d 'which profile a host needs and whether it is up'
+complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a map -d 'show interfaces, routes and split DNS scopes'
+complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a wifi -d 'manage Wi-Fi radio and networks'
+complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a portal -d 'open the waiting captive portal sign-in page'
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a need -d 'run a command once the profile is connected'
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a status -d 'every profile and session'
 complete -c tablet -n "not __fish_seen_subcommand_from $commands" -a history -d 'what happened, newest first'
@@ -31,7 +34,9 @@ complete -c tablet -n "__fish_seen_subcommand_from disconnect" -a "(__tablet_pro
 complete -c tablet -n "__fish_seen_subcommand_from disconnect" -l all -d 'every session'
 complete -c tablet -n "__fish_seen_subcommand_from need" -l reason -r -d 'why the agent needs it'
 complete -c tablet -n "__fish_seen_subcommand_from need" -l timeout -r -d 'seconds to wait for you'
-complete -c tablet -n "__fish_seen_subcommand_from toggle show" -l tab -r -f -a "now checks doctor history" -d 'the tab to open on'
+complete -c tablet -n "__fish_seen_subcommand_from toggle show" -l tab -r -f -a "now wifi map checks doctor history" -d 'the tab to open on'
+complete -c tablet -n "__fish_seen_subcommand_from why map" -l json -d 'print as JSON'
+complete -c tablet -n "__fish_seen_subcommand_from wifi" -a "scan connect disconnect forget on off" -d 'Wi-Fi action'
 complete -c tablet -n "__fish_seen_subcommand_from toggle show" -l center -d 'open centered'
 complete -c tablet -n "__fish_seen_subcommand_from status" -l json -d 'print the snapshot as JSON'
 complete -c tablet -n "__fish_seen_subcommand_from history" -l count -r -d 'how many entries'
