@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://github.com/Lamproom/tablet/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/tablet?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.5)-ebcb8b" alt="Early, version 0.5">
+  <img src="https://img.shields.io/badge/status-early%20(0.6)-ebcb8b" alt="Early, version 0.6">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -115,9 +115,9 @@ toggle, scan trigger, search filter, signal/band/security rows, hidden network
 form, and inline `PasswordEntry` wiped immediately on submit. **Map** renders a
 live Cairo topology graph colored from `bar-anchor`'s active palette, an
 on-demand `Reveal` strip for public egress IP, outside-rule notes, and the
-resolver/route table. **Checks** lists LAN/portal probes, PHY link counters,
-each VPN probe with its time or error, link resolvers and domains, and
-openvpn3's counters. **Doctor** reports openvpn3's health, network stack
+resolver/route table. **Checks** lists failures first, a unified probe matrix,
+link resolvers and domains, openvpn3's counters, PHY link counters, and an
+interactive 6-stage `tablet why` trace card. **Doctor** reports openvpn3's health, network stack
 backends, LLMNR, polkit rule, and any overlapping legacy udev DNS hook.
 **History** is what happened, newest first, kept in
 `~/.local/state/tablet/history.jsonl`.
@@ -145,7 +145,7 @@ tablet doctor
 
 The polkit rule below is at `/usr/share/doc/lamproom-tablet-bin/polkit/50-tablet.rules`.
 
-Tablet is at 0.5. It runs on Linux with Wayland and drives
+Tablet is at 0.6. It runs on Linux with Wayland and drives
 [openvpn3-linux](https://github.com/OpenVPN/openvpn3-linux) (the client for
 OpenVPN's Access Server and CloudConnexa; on Arch it is the `openvpn3` AUR
 package). Under Hyprland the drawer opens at the icon you clicked; under sway
