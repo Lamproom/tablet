@@ -1,183 +1,125 @@
-//! Unified network drawer views for `tablet-board`: captive portal banner,
-//! Ethernet/Wi-Fi link cards, interactive Wi-Fi picker (with inline
-//! `PasswordEntry` cleared immediately on submit), live Cairo split-tunnel
-//! route/DNS topology map colored from `bar_anchor::look::Ink`, and LAN/PHY
-//! diagnostic sections.
+//! Unified network drawer views for `tablet-board`, built from the
+//! domain-agnostic `crate::kit` primitives (`k-*` classes over `@ba_*` tokens
+//! and `bar_anchor::look::Ink`): captive portal banner, Ethernet/Wi-Fi link
+//! cards, 2-line Wi-Fi picker with inline `PasswordEntry`, hybrid Pango+Cairo
+//! split-tunnel topology map, urgency-ordered Checks matrix, interactive
+//! `tablet why` trace card, and Doctor stack card.
 
-use crate::drawer::{Board, Msg};
-use bar_anchor::widgets;
+use crate::drawer::Board;
+use crate::kit::{self, Emphasis, FlowEdge, Mark, Tone};
 use gtk::prelude::*;
+use std::cell::RefCell;
 use std::rc::Rc;
 use tablet_core::config::Config;
-use tablet_core::model::Snapshot;
-use tablet_core::network::{LinkKind, PortalState, WifiNetwork, WifiSecurity, rssi_to_pct};
+use tablet_core::model::{Phase, Snapshot};
+use tablet_core::network::{
+    LinkKind, LinkView, PortalState, WifiNetwork, WifiSecurity, rssi_to_pct,
+};
 use tablet_core::protocol::{Request, SecretString};
-use tablet_core::text::bytes;
+use tablet_core::route::TraceReport;
+use tablet_core::text::{bytes, hhmm};
+use tablet_core::view::{self, CardTone};
 
-fn card(classes: &[&str]) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    b.add_css_class("card");
-    for c in classes {
-        b.add_css_class(c);
+fn map_tone(t: CardTone) -> Tone {
+    match t {
+        CardTone::Go => Tone::Go,
+        CardTone::Caution => Tone::Caution,
+        CardTone::Burn => Tone::Burn,
+        CardTone::Stop => Tone::Stop,
+        CardTone::Frost => Tone::Frost,
+        CardTone::Idle => Tone::Idle,
     }
-    b
-}
-
-fn label(text: &str, classes: &[&str]) -> gtk::Label {
-    let l = widgets::label(text, classes);
-    if !classes.contains(&"t-label") {
-        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    }
-    l
-}
-
-fn wrapped(text: &str, classes: &[&str]) -> gtk::Label {
-    widgets::wrapped(text, classes, None)
-}
-
-fn heading(left: &str, right: &str, phase_cls: Option<&str>) -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    row.add_css_class("heading");
-    let mut left_cls = vec!["t-label"];
-    if let Some(c) = phase_cls {
-        left_cls.push("phase");
-        left_cls.push(c);
-    }
-    let l = label(left, &left_cls);
-    l.set_hexpand(true);
-    row.append(&l);
-    if !right.is_empty() {
-        let mut r_cls = vec!["t-label"];
-        if let Some(c) = phase_cls {
-            r_cls.push("phase");
-            r_cls.push(c);
-        }
-        row.append(&label(right, &r_cls));
-    }
-    row
-}
-
-fn send_async(tx: &async_channel::Sender<Msg>, req: Request) {
-    let tx = tx.clone();
-    std::thread::spawn(move || {
-        let msg = match tablet_core::protocol::request(&req) {
-            Ok(r) => match r.error {
-                Some(e) => Msg::Error(e),
-                None => match r.message {
-                    Some(m) => Msg::Said(m),
-                    None => return,
-                },
-            },
-            Err(e) => Msg::Error(format!("{e:#}")),
-        };
-        let _ = tx.send_blocking(msg);
-    });
-}
-
-fn send_btn(
-    tx: &async_channel::Sender<Msg>,
-    name: &str,
-    text: &str,
-    req: Request,
-    primary: bool,
-) -> gtk::Button {
-    let b = gtk::Button::with_label(text);
-    b.set_widget_name(name);
-    b.set_focus_on_click(false);
-    if primary {
-        b.add_css_class("primary");
-    }
-    let tx = tx.clone();
-    b.connect_clicked(move |_| send_async(&tx, req.clone()));
-    b
 }
 
 /// Captive portal card shown at the top of `Now` when a portal intercepts traffic.
+/// `Open portal sign-in` is filled primary ONLY when it matches `view::primary`.
 pub fn portal_card(d: &Rc<Board>, s: &Snapshot) -> Option<gtk::Box> {
     let lan = s.network.lan.as_ref()?;
     let PortalState::Captive { portal_host } = &lan.portal else {
         return None;
     };
-    let c = card(&["burn"]);
-    c.append(&heading("CAPTIVE PORTAL", "SIGN IN REQUIRED", Some("burn")));
-    c.append(&wrapped(
+    let c = kit::card(Some(Tone::Burn), Emphasis::Tint);
+    let badge = kit::badge("SIGN IN REQUIRED", Tone::Burn);
+    c.append(&kit::heading(
+        "CAPTIVE PORTAL",
+        Some(badge.upcast_ref()),
+        Some(Tone::Burn),
+    ));
+    c.append(&kit::wrapped(
         &format!("Network check was redirected to {portal_host}."),
         &["reason"],
     ));
     let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     btns.add_css_class("actions");
+    let portal_is_primary = view::primary(s).is_some_and(|a| a.request == Request::OpenPortal);
     if s.network.portal_page {
-        btns.append(&send_btn(
-            d.tx(),
+        btns.append(&d.net_button(
             "net:portal:open",
             "Open portal sign-in",
             Request::OpenPortal,
-            true,
+            portal_is_primary,
+            None,
         ));
     }
-    btns.append(&send_btn(
-        d.tx(),
+    btns.append(&d.net_button(
         "net:portal:recheck",
         "Re-check",
         Request::CheckNetwork,
         false,
+        None,
     ));
     c.append(&btns);
     Some(c)
 }
 
-/// Physical link cards + egress strip rendered beneath VPN cards on `Now`.
+/// Physical link cards and neutral egress strip rendered beneath VPN cards on `Now`.
 pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::Box> {
     let mut out = vec![];
+    let any_vpn_up = s.profiles.iter().any(|p| p.phase.up());
     for link in s
         .network
         .links
         .iter()
         .filter(|l| l.kind == LinkKind::Ethernet)
     {
-        let cls = if link.degraded_speed {
-            "caution"
-        } else if link.carrier {
-            "go"
-        } else {
-            "idle-card"
+        let ctone = view::ethernet_tone(link, s.network.lan.as_ref(), s.network.online);
+        let tone = map_tone(ctone);
+        let emphasis = match ctone {
+            CardTone::Caution | CardTone::Burn | CardTone::Stop => Emphasis::Tint,
+            CardTone::Go if !any_vpn_up => Emphasis::Outline,
+            _ => Emphasis::Quiet,
         };
-        let c = card(&[cls]);
-        let badge_txt = if link.degraded_speed {
-            format!(
+        let c = kit::card(Some(tone), emphasis);
+        let badge_txt = match ctone {
+            CardTone::Burn => "PORTAL".to_string(),
+            CardTone::Caution if link.degraded_speed => format!(
                 "{} / {} MAX",
                 link.speed_label().unwrap_or_default(),
                 link.max_speed_mbps.unwrap_or(0)
-            )
-        } else if link.carrier {
-            let mut bits = vec!["UP".to_string()];
-            if let Some(spd) = link.speed_label() {
-                bits.push(spd);
+            ),
+            CardTone::Caution => "LAN DEGRADED".to_string(),
+            CardTone::Go => {
+                let mut bits = vec!["UP".to_string()];
+                if let Some(spd) = link.speed_label() {
+                    bits.push(spd);
+                }
+                if let Some(dup) = &link.duplex {
+                    bits.push(dup.to_uppercase());
+                }
+                bits.join(" \u{b7} ")
             }
-            if let Some(dup) = &link.duplex {
-                bits.push(dup.to_uppercase());
-            }
-            bits.join(" \u{b7} ")
-        } else {
-            "NO CARRIER".into()
+            CardTone::Stop => "LINK DOWN".to_string(),
+            _ => "NO CARRIER".to_string(),
         };
-        let title = match &link.driver {
+        let kicker = match &link.driver {
             Some(drv) => format!("ETHERNET \u{b7} {}", drv.to_uppercase()),
             None => "ETHERNET".into(),
         };
-        c.append(&heading(
-            &title,
-            &badge_txt,
-            Some(if link.degraded_speed {
-                "caution"
-            } else if link.carrier {
-                "go"
-            } else {
-                "idle"
-            }),
-        ));
+        let badge = kit::badge(&badge_txt, tone);
+        c.append(&kit::heading(&kicker, Some(badge.upcast_ref()), Some(tone)));
+
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let name = label(&link.name, &["big"]);
+        let name = kit::label(&link.name, &["card-title", "mono"]);
         name.set_hexpand(true);
         top.append(&name);
         let mut sub_bits = vec![];
@@ -190,51 +132,71 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
             sub_bits.push(format!("gw {gw}"));
         }
         if !sub_bits.is_empty() {
-            top.append(&label(&sub_bits.join(" \u{b7} "), &["dim", "mono"]));
+            let sub = kit::ellipsized(
+                &sub_bits.join(" \u{b7} "),
+                &["dim", "mono", "k-sub"],
+                gtk::pango::EllipsizeMode::End,
+            );
+            top.append(&sub);
         }
         c.append(&top);
+
         if let Some(lan) = &s.network.lan
             && !lan.probes.is_empty()
             && link.default_route
         {
-            let mut peers = vec![];
-            for pr in &lan.probes {
-                let mark = if pr.ok { "\u{2713}" } else { "\u{2717}" };
-                let ms = if pr.ok {
-                    format!(" {}ms", pr.ms)
-                } else {
-                    String::new()
-                };
-                let short = pr.target.split(':').next().unwrap_or(&pr.target);
-                peers.push(format!("{short}{ms} {mark}"));
-            }
-            let pl = wrapped(&peers.join("  "), &["dim", "mono"]);
-            c.append(&pl);
+            let well = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            well.add_css_class("k-well-strip");
+            let chips: Vec<gtk::Widget> = lan
+                .probes
+                .iter()
+                .map(|pr| {
+                    let chip = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                    chip.add_css_class("k-peer-chip");
+                    let short = view::probe_display_name(&pr.target, &cfg.network.peers);
+                    let lbl = kit::label(&short, &["k-peer-text"]);
+                    let mark_txt = if pr.ok {
+                        format!("{}ms \u{2713}", pr.ms)
+                    } else {
+                        "\u{2717}".into()
+                    };
+                    let m = kit::label(
+                        &mark_txt,
+                        &["k-peer-text", "num", if pr.ok { "k-go" } else { "k-stop" }],
+                    );
+                    chip.append(&lbl);
+                    chip.append(&m);
+                    chip.upcast::<gtk::Widget>()
+                })
+                .collect();
+            well.append(&kit::badge_row(chips));
+            c.append(&well);
         }
+
         let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         btns.add_css_class("actions");
-        btns.append(&send_btn(
-            d.tx(),
+        btns.append(&d.net_button(
             "net:lan:check",
             "Check LAN",
             Request::CheckNetwork,
             false,
+            None,
         ));
         if link.managed_by == "networkd" {
-            btns.append(&send_btn(
-                d.tx(),
+            btns.append(&d.net_button(
                 &format!("net:renew:{}", link.name),
                 "Renew DHCP",
                 Request::LinkRenew {
                     device: link.name.clone(),
                 },
                 false,
+                None,
             ));
         }
         if let Some(metric) = link.metric {
-            let meta = label(
+            let meta = kit::label(
                 &format!("metric {metric} \u{b7} mtu {}", link.mtu),
-                &["dim", "mono"],
+                &["dim", "mono", "k-sub"],
             );
             meta.set_hexpand(true);
             meta.set_xalign(1.0);
@@ -244,7 +206,7 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
         out.push(c);
     }
 
-    // Compact Wi-Fi summary card on Now tab.
+    // Wi-Fi summary card on Now tab.
     let w = &s.network.wifi;
     if w.device.is_some() || s.network.links.iter().any(|l| l.kind == LinkKind::Wifi) {
         let dev = w
@@ -258,48 +220,69 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
                     .map(|l| l.name.as_str())
             })
             .unwrap_or("wlan");
-        let active = w.active_ssid.as_deref();
-        let c = card(&[if active.is_some() { "go" } else { "idle-card" }]);
-        let right = if w.rfkill_blocked {
-            "RFKILL BLOCKED".to_string()
-        } else if let Some(rssi) = w.active_rssi {
-            format!("CONNECTED \u{b7} {} dBm", rssi)
-        } else if w.powered {
-            "RADIO ON \u{b7} IDLE".to_string()
-        } else {
-            "STANDBY \u{b7} RADIO OFF".to_string()
+        let on_default = s.network.default_device.as_deref() == Some(dev);
+        let ctone = view::wifi_tone(w, s.network.lan.as_ref(), on_default);
+        let tone = map_tone(ctone);
+        let status_lbl = view::wifi_status_label(w, s.network.lan.as_ref(), on_default);
+        let emphasis = match ctone {
+            CardTone::Burn | CardTone::Caution => Emphasis::Tint,
+            _ => Emphasis::Quiet,
         };
-        c.append(&heading(
+        let c = kit::card(Some(tone), emphasis);
+        let badge_txt = match (ctone, w.active_rssi) {
+            (CardTone::Go, Some(rssi)) => format!("{status_lbl} \u{b7} {rssi} dBm"),
+            _ => status_lbl.to_string(),
+        };
+        let badge = kit::badge(&badge_txt, tone);
+        c.append(&kit::heading(
             &format!("WI-FI \u{b7} {}", w.backend.to_uppercase()),
-            &right,
-            Some(if active.is_some() { "go" } else { "idle" }),
+            Some(badge.upcast_ref()),
+            Some(tone),
         ));
-        let line = match active {
-            Some(ssid) => format!(
-                "{dev} \u{b7} {ssid}{}",
-                w.active_band
-                    .as_deref()
-                    .map(|b| format!(" ({b})"))
-                    .unwrap_or_default()
-            ),
-            None if w.backend == "none" => {
-                format!("{dev} \u{b7} install iwd or NetworkManager for control")
+
+        let mid = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+        if let Some(ssid) = w.active_ssid.as_deref() {
+            let portal = on_default
+                && s.network
+                    .lan
+                    .as_ref()
+                    .is_some_and(|l| l.portal.is_captive());
+            let sig = kit::wifi_signal(w.active_rssi.unwrap_or(-70), tone, portal);
+            mid.append(&sig);
+            let t = kit::ellipsized(
+                ssid,
+                &["card-title", "mono"],
+                gtk::pango::EllipsizeMode::End,
+            );
+            t.set_hexpand(true);
+            mid.append(&t);
+            if let Some(band) = w.active_band.as_deref() {
+                mid.append(&kit::badge(band, Tone::Idle));
             }
-            None => format!(
-                "{dev} \u{b7} rfkill {}",
-                if w.rfkill_blocked {
-                    "blocked"
-                } else {
-                    "unblocked"
-                }
-            ),
-        };
-        c.append(&label(&line, &["dim", "mono"]));
+        } else {
+            let line = if w.backend == "none" {
+                format!("{dev} \u{b7} install iwd or NetworkManager for control")
+            } else {
+                format!(
+                    "{dev} \u{b7} rfkill {}",
+                    if w.rfkill_blocked {
+                        "blocked"
+                    } else {
+                        "unblocked"
+                    }
+                )
+            };
+            mid.append(&kit::label(&line, &["dim", "mono", "k-sub"]));
+        }
+        c.append(&mid);
+
         if w.backend != "none" {
             let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             btns.add_css_class("actions");
-            btns.append(&send_btn(
-                d.tx(),
+            let confirm = w
+                .powered
+                .then_some(("wifi:power:off", "Press again to disable Wi-Fi"));
+            btns.append(&d.net_button(
                 "wifi:power",
                 if w.powered {
                     "Disable Wi-Fi"
@@ -310,6 +293,7 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
                     enabled: !w.powered,
                 },
                 false,
+                confirm,
             ));
             let open_wifi = gtk::Button::with_label("Open Wi-Fi");
             open_wifi.set_widget_name("wifi:open");
@@ -322,84 +306,93 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
         out.push(c);
     }
 
-    // Egress / split-tunnel note strip.
+    // Neutral default egress info strip (LLMNR/mDNS live in Doctor).
     if s.network.online {
-        let strip = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        strip.add_css_class("egress-strip");
+        let strip = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+        strip.add_css_class("k-strip");
         let dev = s.network.default_device.as_deref().unwrap_or("link");
         let outside_count: usize = cfg.profiles.iter().map(|p| p.outside.len()).sum();
-        let mut msg = format!("Default egress via {dev} (non-VPN)");
-        if outside_count > 0 {
-            msg.push_str(&format!(" \u{b7} {outside_count} outside rule(s)"));
-        }
-        if let Some(llmnr) = &s.network.resolver.llmnr_global {
-            msg.push_str(&format!(" \u{b7} LLMNR={llmnr}"));
-        }
-        strip.append(&wrapped(&msg, &["mono"]));
+        let pill = kit::badge("EGRESS", Tone::Idle);
+        pill.set_valign(gtk::Align::Center);
+        strip.append(&pill);
+        let msg = if outside_count > 0 {
+            format!("Default via {dev} (non-VPN) \u{b7} {outside_count} outside rule(s)")
+        } else {
+            format!("Default via {dev} (non-VPN)")
+        };
+        let lbl = kit::wrapped(&msg, &["mono", "k-sub"]);
+        lbl.set_hexpand(true);
+        strip.append(&lbl);
         out.push(strip);
     }
     out
 }
 
-/// Renders the `Wi-Fi` tab with radio toggle, scan, filter, active card,
-/// inline `PasswordEntry` passphrase prompt, and hidden network entry.
+/// Renders the `Wi-Fi` tab with real `gtk::Switch` radio control, live match
+/// count, 2-line AP rows with Cairo signal arcs, direct-join for saved networks,
+/// inline `PasswordEntry` prompt, and hidden network form.
 pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
     let w = &s.network.wifi;
     if w.backend == "none" {
-        let c = card(&["idle-card"]);
-        c.append(&heading("WI-FI BACKEND", "UNAVAILABLE", Some("idle")));
-        c.append(&wrapped(
+        d.clear_wifi_state_quiet();
+        let c = kit::card(Some(Tone::Idle), Emphasis::Quiet);
+        let badge = kit::badge("UNAVAILABLE", Tone::Idle);
+        c.append(&kit::heading(
+            "WI-FI BACKEND",
+            Some(badge.upcast_ref()),
+            Some(Tone::Idle),
+        ));
+        c.append(&kit::wrapped(
             "No Wi-Fi control daemon is running. Install and start iwd (for systemd-networkd) or NetworkManager to scan and join networks from Tablet.",
-            &["dim"],
+            &["dim", "reason"],
         ));
         content.append(&c);
         return;
     }
 
-    let ctrl = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    ctrl.add_css_class("actions");
-    let dev_lbl = label(
-        &format!("{} ({})", w.device.as_deref().unwrap_or("wlan"), w.backend),
-        &["bright", "mono"],
+    // Radio control bar with real Switch + Scan/Hidden buttons.
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    bar.add_css_class("k-radio-bar");
+    let dev = w.device.as_deref().unwrap_or("wlan");
+    let online = d.is_online();
+    let (sw_row, radio_sw, sw_guard) = kit::switch_row(
+        "wifi:radio",
+        dev,
+        Some(&format!("({})", w.backend)),
+        w.powered,
+        online,
+        {
+            let d = d.clone();
+            move |want| d.toggle_wifi_radio(want)
+        },
     );
-    dev_lbl.set_hexpand(true);
-    ctrl.append(&dev_lbl);
-    let radio_btn = gtk::Button::with_label(if w.powered { "Radio: ON" } else { "Radio: OFF" });
-    radio_btn.set_widget_name("wifi:radio");
-    radio_btn.set_focus_on_click(false);
-    {
-        let tx = d.tx().clone();
-        let bd = d.clone();
-        radio_btn.connect_clicked(move |_| {
-            let powered = bd
-                .current_snap()
-                .map(|s| s.network.wifi.powered)
-                .unwrap_or(false);
-            send_async(&tx, Request::WifiPower { enabled: !powered });
-        });
-    }
-    ctrl.append(&radio_btn);
-    ctrl.append(&send_btn(
-        d.tx(),
-        "wifi:scan",
-        "Scan",
-        Request::WifiScan,
-        false,
-    ));
+    d.register_drawn("wifi:radio");
+    sw_row.set_hexpand(true);
+    bar.append(&sw_row);
+    let act_box = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    act_box.add_css_class("actions");
+    act_box.append(&d.net_button("wifi:scan", "Scan", Request::WifiScan, false, None));
     let hidden_btn = gtk::Button::with_label("Hidden");
     hidden_btn.set_widget_name("wifi:hidden");
     hidden_btn.set_focus_on_click(false);
+    hidden_btn.set_sensitive(online);
     {
         let bd = d.clone();
         hidden_btn.connect_clicked(move |_| bd.toggle_hidden_wifi());
     }
-    ctrl.append(&hidden_btn);
-    content.append(&ctrl);
+    act_box.append(&hidden_btn);
+    bar.append(&act_box);
+    content.append(&bar);
 
     // Hidden network join form lives above the filter so filtering never tears it down.
     if d.wifi_hidden_open() {
-        let hc = card(&["selected"]);
-        hc.append(&heading("JOIN HIDDEN NETWORK", "HIDDEN", Some("frost")));
+        let hc = kit::card(None, Emphasis::Selected);
+        let badge = kit::badge("HIDDEN", Tone::Frost);
+        hc.append(&kit::heading(
+            "JOIN HIDDEN NETWORK",
+            Some(badge.upcast_ref()),
+            Some(Tone::Frost),
+        ));
         let ssid_in = gtk::Entry::new();
         ssid_in.set_placeholder_text(Some("Network name (SSID)"));
         let sec_dd = gtk::DropDown::from_strings(&["WPA2", "WPA3", "Open"]);
@@ -412,10 +405,11 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
         let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         btns.add_css_class("actions");
         let join = gtk::Button::with_label("Join hidden");
+        join.set_widget_name("wifi:hidden:join");
         join.set_focus_on_click(false);
+        join.set_sensitive(online);
         join.add_css_class("primary");
         let submit_hidden: Rc<dyn Fn()> = {
-            let tx = d.tx().clone();
             let bd = d.clone();
             let s_in = ssid_in.downgrade();
             let sec_in = sec_dd.downgrade();
@@ -440,22 +434,19 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
                     _ => "wpa2",
                 };
                 let raw_pw = p_in.text().to_string();
-                p_in.set_text(""); // Wipe entry immediately.
+                p_in.set_text("");
                 let passphrase = if security == "open" || raw_pw.is_empty() {
                     None
                 } else {
                     Some(SecretString::new(raw_pw))
                 };
-                send_async(
-                    &tx,
-                    Request::WifiConnect {
-                        ssid,
-                        passphrase,
-                        security: Some(security.into()),
-                        hidden: true,
-                        auto_connect: a_chk.is_active(),
-                    },
-                );
+                bd.send_req(Request::WifiConnect {
+                    ssid,
+                    passphrase,
+                    security: Some(security.into()),
+                    hidden: true,
+                    auto_connect: a_chk.is_active(),
+                });
                 bd.toggle_hidden_wifi();
             })
         };
@@ -476,6 +467,7 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
             pw_in.connect_activate(move |_| sh());
         }
         let cancel = gtk::Button::with_label("Cancel");
+        cancel.set_widget_name("wifi:hidden:cancel");
         cancel.set_focus_on_click(false);
         {
             let bd = d.clone();
@@ -504,55 +496,60 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
         }
     }
 
-    // Filter input updates the list box in place from the latest snapshot so typing never loses focus.
+    // Filter row with live match count pill.
+    let filter_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let filter_entry = gtk::SearchEntry::new();
     filter_entry.set_placeholder_text(Some("Filter networks..."));
+    filter_entry.set_hexpand(true);
     filter_entry.set_text(&d.wifi_filter());
+    let count_badge = kit::badge("0 found", Tone::Idle);
+    filter_row.append(&filter_entry);
+    filter_row.append(&count_badge);
     let list_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
     {
         let bd = d.clone();
         let lb = list_box.clone();
+        let cb = count_badge.clone();
         filter_entry.connect_search_changed(move |e| {
             let q = e.text().to_string();
-            // Skip GTK4's delayed search-changed after initial set_text.
             if q == bd.wifi_filter() {
                 return;
             }
             bd.set_wifi_filter_raw(q);
             if let Some(snap) = bd.current_snap() {
+                // Preserve any half-typed passphrase while filtering if the AP remains visible.
+                bd.stash_wifi_pw_draft();
                 bar_anchor::widgets::clear(&lb);
-                populate_wifi_list(&bd, &lb, &snap);
+                populate_wifi_list(&bd, &lb, &cb, &snap);
             }
         });
     }
-    content.append(&filter_entry);
+    content.append(&filter_row);
     // Append list_box before populating so grab_focus runs on rooted widgets.
     content.append(&list_box);
-    populate_wifi_list(d, &list_box, s);
-    // Clear any unused one-shot focus flag (e.g. saved/open network card).
+    populate_wifi_list(d, &list_box, &count_badge, s);
     let _ = d.take_wifi_focus_form();
-    d.set_wifi_widgets(list_box, radio_btn, filter_entry);
+    d.set_wifi_widgets(list_box, radio_sw, sw_guard, count_badge, filter_entry);
 }
 
-/// Refreshes the Wi-Fi radio label and network list without disturbing filter entry focus.
+/// Refreshes the Wi-Fi radio switch, match count, and network list in place
+/// without disturbing filter entry focus or the hidden network form.
 pub fn refresh_wifi_in_place(d: &Rc<Board>, s: &Snapshot) {
-    if let Some(radio) = d.wifi_radio_widget() {
-        radio.set_label(if s.network.wifi.powered {
-            "Radio: ON"
-        } else {
-            "Radio: OFF"
-        });
-    }
-    if let Some(lb) = d.wifi_list_widget() {
+    d.sync_wifi_radio(s.network.wifi.powered, d.is_online());
+    if let (Some(lb), Some(cb)) = (d.wifi_list_widget(), d.wifi_count_widget()) {
+        d.stash_wifi_pw_draft();
+        let focused = d.save_and_clear_focus_in(&lb);
         bar_anchor::widgets::clear(&lb);
-        populate_wifi_list(d, &lb, s);
+        populate_wifi_list(d, &lb, &cb, s);
+        d.restore_focus_in(&lb, focused);
     }
 }
 
-fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
+fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Label, s: &Snapshot) {
     d.set_wifi_pw(None);
+    d.set_wifi_auto(None);
     let w = &s.network.wifi;
-
+    let online = d.is_online();
     let filter = d.wifi_filter().to_ascii_lowercase();
     let selected = d.wifi_selected();
     let mut rendered_selected = false;
@@ -561,74 +558,131 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
         .iter()
         .filter(|n| filter.is_empty() || n.ssid.to_ascii_lowercase().contains(&filter))
         .collect();
+    count_badge.set_text(&format!("{} found", visible.len()));
+
     if visible.is_empty() {
         if selected.is_some() {
             d.clear_wifi_selected_quiet();
         }
-        let c = card(&[]);
-        c.append(&wrapped(
-            if w.powered {
-                "No networks found yet. Click Scan to search."
-            } else {
-                "Wi-Fi radio is off."
-            },
-            &["dim"],
-        ));
+        let c = kit::card(Some(Tone::Idle), Emphasis::Quiet);
+        let empty_msg = if !w.powered {
+            "Wi-Fi radio is off.".into()
+        } else if !filter.is_empty() {
+            format!("No networks match \"{}\".", d.wifi_filter())
+        } else {
+            "No networks found yet. Click Scan to search.".into()
+        };
+        c.append(&kit::wrapped(&empty_msg, &["dim", "reason"]));
         content.append(&c);
         return;
     }
 
+    let action_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+    let on_default = w
+        .device
+        .as_deref()
+        .is_some_and(|dev| s.network.default_device.as_deref() == Some(dev));
+
     for net in visible {
         let is_sel = selected.as_deref() == Some(net.ssid.as_str());
         if net.connected {
-            let c = card(&["go"]);
+            let ctone = view::wifi_tone(w, s.network.lan.as_ref(), on_default);
+            let tone = map_tone(ctone);
+            let status_txt = view::wifi_status_label(w, s.network.lan.as_ref(), on_default);
+            let portal = on_default
+                && s.network
+                    .lan
+                    .as_ref()
+                    .is_some_and(|l| l.portal.is_captive());
+            let emphasis = if matches!(ctone, CardTone::Burn | CardTone::Caution) {
+                Emphasis::Tint
+            } else {
+                Emphasis::Outline
+            };
+            let c = kit::card(Some(tone), emphasis);
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+            top.append(&kit::wifi_signal(net.rssi_dbm, tone, portal));
+            let title = kit::ellipsized(
+                &net.ssid,
+                &["card-title", "mono"],
+                gtk::pango::EllipsizeMode::End,
+            );
+            title.set_hexpand(true);
+            top.append(&title);
             let pct = rssi_to_pct(net.rssi_dbm);
-            c.append(&heading(
-                &format!("{} \u{b7} CONNECTED", net.ssid),
+            top.append(&kit::label(
                 &format!("{} dBm ({pct}%)", net.rssi_dbm),
-                Some("go"),
+                &["k-row-val", "num", tone.class()],
             ));
-            let mut tags = vec![net.security.label().to_string()];
+            c.append(&top);
+
+            let mut badges: Vec<gtk::Widget> = vec![kit::badge(status_txt, tone).upcast()];
             if !net.band.is_empty() {
-                tags.push(net.band.clone());
+                badges.push(kit::badge(&net.band, Tone::Frost).upcast());
             }
+            badges.push(kit::badge(net.security.label(), Tone::Plain).upcast());
             if let Some(rate) = w.active_rate_mbps {
-                tags.push(format!("{rate} Mb/s"));
+                badges.push(kit::badge(&format!("{rate} Mb/s"), Tone::Idle).upcast());
             }
             if net.auto_connect {
-                tags.push("auto".into());
+                badges.push(kit::badge("Auto", Tone::Go).upcast());
             }
-            c.append(&label(&tags.join(" \u{b7} "), &["dim", "mono"]));
+            c.append(&kit::badge_row(badges));
+
             let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             btns.add_css_class("actions");
-            btns.append(&send_btn(
-                d.tx(),
+            btns.append(&d.net_button(
                 "wifi:disc",
                 "Disconnect",
                 Request::WifiDisconnect,
                 false,
+                None,
             ));
             if net.saved {
-                btns.append(&send_btn(
-                    d.tx(),
-                    &format!("wifi:forget:{}", net.ssid),
+                let key = format!("wifi:forget:{}", net.ssid);
+                let prompt = format!("Press again to forget {}", net.ssid);
+                btns.append(&d.net_button(
+                    &key,
                     "Forget",
                     Request::WifiForget {
                         ssid: net.ssid.clone(),
                     },
                     false,
+                    Some((&key, &prompt)),
                 ));
             }
             c.append(&btns);
             content.append(&c);
         } else if is_sel {
             rendered_selected = true;
-            let c = card(&["caution"]);
-            c.append(&heading(
+            let c = kit::card(None, Emphasis::Selected);
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+            top.append(&kit::wifi_signal(net.rssi_dbm, Tone::Frost, net.portal));
+            let title = kit::ellipsized(
                 &net.ssid,
+                &["card-title", "mono"],
+                gtk::pango::EllipsizeMode::End,
+            );
+            title.set_hexpand(true);
+            top.append(&title);
+            top.append(&kit::label(
                 &format!("{} dBm", net.rssi_dbm),
-                Some("frost"),
+                &["k-row-val", "dim", "num"],
             ));
+            c.append(&top);
+
+            let mut badges: Vec<gtk::Widget> = vec![];
+            if !net.band.is_empty() {
+                badges.push(kit::badge(&net.band, Tone::Frost).upcast());
+            }
+            badges.push(kit::badge(net.security.label(), Tone::Plain).upcast());
+            if net.saved {
+                badges.push(kit::badge("Saved", Tone::Go).upcast());
+            } else if net.security != WifiSecurity::Open {
+                badges.push(kit::badge("Passphrase required", Tone::Caution).upcast());
+            }
+            c.append(&kit::badge_row(badges));
+
             let blocked_enterprise = net.security == WifiSecurity::Enterprise && !net.saved;
             let need_pw = !net.saved && net.security != WifiSecurity::Open && !blocked_enterprise;
             let mut focus_pw: Option<gtk::PasswordEntry> = None;
@@ -636,7 +690,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
             btns.add_css_class("actions");
             let mut clear_pw: Option<gtk::glib::WeakRef<gtk::PasswordEntry>> = None;
             if blocked_enterprise {
-                c.append(&wrapped(
+                c.append(&kit::wrapped(
                     "802.1X Enterprise requires backend profile setup.",
                     &["dim", "reason"],
                 ));
@@ -644,20 +698,23 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
                 let pw_in = gtk::PasswordEntry::new();
                 pw_in.set_show_peek_icon(true);
                 pw_in.set_placeholder_text(Some("Passphrase"));
+                if let Some(draft) = d.take_wifi_pw_draft() {
+                    pw_in.set_text(&draft);
+                }
                 let auto_chk = gtk::CheckButton::with_label("Auto-connect");
-                auto_chk.set_active(true);
+                auto_chk.set_active(d.take_wifi_auto_draft().unwrap_or(true));
                 if need_pw {
                     c.append(&pw_in);
                     c.append(&auto_chk);
-                    c.append(&wrapped(
+                    c.append(&kit::wrapped(
                         "Sent straight to the backend Agent over D-Bus; never logged or stored by Tablet.",
                         &["dim", "reason"],
                     ));
+                    d.set_wifi_auto(Some(auto_chk.clone()));
                     focus_pw = Some(pw_in.clone());
                     clear_pw = Some(pw_in.downgrade());
                 }
                 let submit_sel: Rc<dyn Fn()> = {
-                    let tx = d.tx().clone();
                     let bd = d.clone();
                     let ssid = net.ssid.clone();
                     let sec = net.security;
@@ -667,28 +724,20 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
                         let passphrase = if need_pw {
                             p_in.upgrade().and_then(|p| {
                                 let raw = p.text().to_string();
-                                p.set_text(""); // Wipe entry immediately.
+                                p.set_text("");
                                 (!raw.is_empty()).then(|| SecretString::new(raw))
                             })
                         } else {
                             None
                         };
                         let auto_connect = a_chk.upgrade().is_none_or(|c| c.is_active());
-                        send_async(
-                            &tx,
-                            Request::WifiConnect {
-                                ssid: ssid.clone(),
-                                passphrase,
-                                security: Some(match sec {
-                                    WifiSecurity::Wpa3 => "wpa3".into(),
-                                    WifiSecurity::Open => "open".into(),
-                                    WifiSecurity::Enterprise => "enterprise".into(),
-                                    _ => "wpa2".into(),
-                                }),
-                                hidden: false,
-                                auto_connect,
-                            },
-                        );
+                        bd.send_req(Request::WifiConnect {
+                            ssid: ssid.clone(),
+                            passphrase,
+                            security: Some(security_slug(sec).into()),
+                            hidden: false,
+                            auto_connect,
+                        });
                         bd.set_wifi_selected(None);
                     })
                 };
@@ -697,12 +746,15 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
                     pw_in.connect_activate(move |_| ss());
                 }
                 let go = gtk::Button::with_label("Connect");
+                go.set_widget_name(&format!("wifi:connect:{}", net.ssid));
                 go.set_focus_on_click(false);
+                go.set_sensitive(online);
                 go.add_css_class("primary");
                 go.connect_clicked(move |_| submit_sel());
                 btns.append(&go);
             }
             let cancel = gtk::Button::with_label("Cancel");
+            cancel.set_widget_name(&format!("wifi:cancel:{}", net.ssid));
             cancel.set_focus_on_click(false);
             {
                 let bd = d.clone();
@@ -717,17 +769,27 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
             btns.append(&cancel);
             if net.saved {
                 let forget = gtk::Button::with_label("Forget");
-                forget.set_widget_name(&format!("wifi:forget:{}", net.ssid));
+                let key = format!("wifi:forget:{}", net.ssid);
+                let prompt = format!("Press again to forget {}", net.ssid);
+                forget.set_widget_name(&key);
                 forget.set_focus_on_click(false);
-                let tx = d.tx().clone();
+                forget.set_sensitive(online);
+                d.register_drawn(&key);
                 let bd = d.clone();
                 let ssid = net.ssid.clone();
+                let key_c = key.clone();
                 let cpw = clear_pw;
                 forget.connect_clicked(move |_| {
+                    if !bd.settled(&key_c)
+                        || bd.just_pressed(&key_c)
+                        || !bd.confirm_again(&key_c, &prompt)
+                    {
+                        return;
+                    }
                     if let Some(p) = cpw.as_ref().and_then(|w| w.upgrade()) {
                         p.set_text("");
                     }
-                    send_async(&tx, Request::WifiForget { ssid: ssid.clone() });
+                    bd.send_req(Request::WifiForget { ssid: ssid.clone() });
                     bd.set_wifi_selected(None);
                 });
                 btns.append(&forget);
@@ -741,43 +803,84 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
                 }
             }
         } else {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            row.add_css_class("net-row");
-            if net.portal {
-                row.add_css_class("portal");
-            }
-            let mut meta_parts = vec![];
+            let lead_tone = if net.portal {
+                Tone::Burn
+            } else if net.rssi_dbm >= -60 {
+                Tone::Go
+            } else {
+                Tone::Idle
+            };
+            let sig = kit::wifi_signal(net.rssi_dbm, lead_tone, net.portal);
+            let mut badges: Vec<gtk::Widget> = vec![];
             if !net.band.is_empty() {
-                meta_parts.push(net.band.as_str());
+                badges.push(kit::badge(&net.band, Tone::Idle).upcast());
             }
-            meta_parts.push(net.security.label());
+            badges.push(kit::badge(net.security.label(), Tone::Plain).upcast());
             if net.saved {
-                meta_parts.push("saved");
+                badges.push(kit::badge("Saved", Tone::Go).upcast());
             }
             if net.portal {
-                meta_parts.push("PORTAL");
+                badges.push(kit::badge("PORTAL", Tone::Burn).upcast());
             }
-            let meta = meta_parts.join(" \u{b7} ");
-            let name = label(&net.ssid, &["bright", "mono"]);
-            name.set_hexpand(true);
-            row.append(&name);
-            row.append(&label(&meta, &["dim", "mono"]));
-            row.append(&label(&format!("{} dBm", net.rssi_dbm), &["dim", "mono"]));
-            let pick =
-                gtk::Button::with_label(if net.saved || net.security == WifiSecurity::Open {
-                    "Join"
-                } else {
-                    "Select"
-                });
-            pick.set_widget_name(&format!("wifi:join:{}", net.ssid));
-            pick.set_focus_on_click(false);
-            pick.add_css_class("flat-chip");
-            {
+
+            let direct_join = net.saved || net.security == WifiSecurity::Open;
+            let action_top: gtk::Widget = if direct_join {
+                let b = d.net_button(
+                    &format!("wifi:join:{}", net.ssid),
+                    "Join",
+                    Request::WifiConnect {
+                        ssid: net.ssid.clone(),
+                        passphrase: None,
+                        security: Some(security_slug(net.security).into()),
+                        hidden: false,
+                        auto_connect: net.auto_connect || net.saved,
+                    },
+                    false,
+                    None,
+                );
+                b.add_css_class("flat-chip");
+                b.upcast()
+            } else {
+                let pick = gtk::Button::with_label("Select");
+                pick.set_widget_name(&format!("wifi:join:{}", net.ssid));
+                pick.set_focus_on_click(false);
+                pick.set_sensitive(online);
+                pick.add_css_class("flat-chip");
                 let bd = d.clone();
                 let ssid = net.ssid.clone();
                 pick.connect_clicked(move |_| bd.set_wifi_selected(Some(ssid.clone())));
-            }
-            row.append(&pick);
+                pick.upcast()
+            };
+
+            let forget_bot: Option<gtk::Widget> = if net.saved {
+                let key = format!("wifi:forget:{}", net.ssid);
+                let prompt = format!("Press again to forget {}", net.ssid);
+                let fb = d.net_button(
+                    &key,
+                    "Forget",
+                    Request::WifiForget {
+                        ssid: net.ssid.clone(),
+                    },
+                    false,
+                    Some((&key, &prompt)),
+                );
+                fb.add_css_class("flat-chip");
+                fb.add_css_class("k-mini");
+                Some(fb.upcast())
+            } else {
+                None
+            };
+
+            let row = kit::list_row(
+                Some(sig.upcast_ref()),
+                &net.ssid,
+                &format!("{} dBm", net.rssi_dbm),
+                badges,
+                Some(&action_top),
+                forget_bot.as_ref(),
+                net.portal.then_some(Tone::Burn),
+                Some(&action_group),
+            );
             content.append(&row);
         }
     }
@@ -786,440 +889,1091 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
     }
 }
 
-/// Renders the `Map` tab: live Cairo topology graph colored from `bar_anchor::look::Ink`,
-/// click-to-reveal ISP egress IP, and resolver/route table.
-pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config) {
-    let well = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    well.add_css_class("map-well");
-    let area = gtk::DrawingArea::new();
-    area.set_content_height(190);
-    area.set_hexpand(true);
-    let snap = s.clone();
-    let cfg_c = cfg.clone();
-    area.set_draw_func(move |area, cr, w, h| {
-        draw_map_topology(area, cr, w as f64, h as f64, &snap, &cfg_c);
+fn security_slug(sec: WifiSecurity) -> &'static str {
+    match sec {
+        WifiSecurity::Wpa3 => "wpa3",
+        WifiSecurity::Open => "open",
+        WifiSecurity::Enterprise => "enterprise",
+        _ => "wpa2",
+    }
+}
+
+fn map_node(title: &str, sub: &str, tone: Tone, dashed: bool) -> gtk::Box {
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    b.add_css_class("k-map-node");
+    b.add_css_class(if dashed {
+        Tone::Idle.class()
+    } else {
+        tone.class()
     });
-    well.append(&area);
+    let t = kit::ellipsized(
+        title,
+        &["k-map-title", "mono", tone.class()],
+        gtk::pango::EllipsizeMode::End,
+    );
+    let s = kit::ellipsized(sub, &["k-map-sub", "mono"], gtk::pango::EllipsizeMode::End);
+    b.append(&t);
+    b.append(&s);
+    b
+}
+
+/// Renders the `Map` tab: hybrid Pango+Cairo 3-column split-tunnel topology,
+/// dynamic-badge ISP egress strip, peer-matched RTT card, and aligned route grid.
+pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config) {
+    let well = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    well.add_css_class("k-map-well");
+
+    let cols = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    let make_col = |title: &str| {
+        let wrap = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        wrap.set_hexpand(true);
+        let h = kit::label(title, &["k-map-col-hdr"]);
+        h.set_xalign(0.0);
+        let inner = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        inner.set_vexpand(true);
+        inner.set_valign(gtk::Align::Center);
+        wrap.append(&h);
+        wrap.append(&inner);
+        (wrap, inner)
+    };
+    let (left_wrap, left_col) = make_col("HOST");
+    let (mid_wrap, mid_col) = make_col("INTERFACES");
+    let (right_wrap, right_col) = make_col("DESTINATIONS");
+
+    let mode = if s.network.resolver.mode.is_empty() {
+        "resolver"
+    } else {
+        &s.network.resolver.mode
+    };
+    let host_node = map_node(
+        "HOST",
+        &format!(
+            "{mode} \u{b7} {}L/{}R",
+            s.network.links.len(),
+            s.network.routes.len()
+        ),
+        Tone::Frost,
+        false,
+    );
+    left_col.append(&host_node);
+
+    // Prioritize default link and active tunnels so nothing important hides past 4.
+    let mut links_sorted: Vec<&LinkView> = s.network.links.iter().collect();
+    links_sorted.sort_by_key(|l| {
+        if l.default_route {
+            0u8
+        } else if l.kind.is_tunnel() && l.carrier {
+            1
+        } else if l.carrier {
+            2
+        } else {
+            3
+        }
+    });
+    let shown: Vec<&LinkView> = links_sorted.iter().take(4).copied().collect();
+    let hidden_count = links_sorted.len().saturating_sub(shown.len());
+
+    let edges: Rc<RefCell<Vec<FlowEdge>>> = Rc::new(RefCell::new(vec![]));
+    let mut default_node: Option<gtk::Widget> = None;
+    let mut tunnel_nodes: Vec<(&LinkView, gtk::Widget, Tone)> = vec![];
+
+    for link in &shown {
+        let (tone, dashed) = if !link.carrier {
+            (Tone::Idle, true)
+        } else if link.kind == LinkKind::Ethernet {
+            (
+                map_tone(view::ethernet_tone(
+                    link,
+                    s.network.lan.as_ref(),
+                    s.network.online,
+                )),
+                false,
+            )
+        } else if link.kind == LinkKind::Wifi {
+            (
+                map_tone(view::wifi_tone(
+                    &s.network.wifi,
+                    s.network.lan.as_ref(),
+                    link.default_route,
+                )),
+                false,
+            )
+        } else if link.kind.is_tunnel() {
+            let prof = s.profiles.iter().find(|p| {
+                p.session
+                    .as_ref()
+                    .is_some_and(|sess| sess.device == link.name)
+            });
+            let ttone = match prof {
+                Some(p) if matches!(p.phase, Phase::Failed | Phase::Dropped | Phase::Stale) => {
+                    Tone::Stop
+                }
+                Some(p)
+                    if p.health.degraded()
+                        || matches!(
+                            p.phase,
+                            Phase::SignIn | Phase::Starting | Phase::Reconnecting
+                        ) =>
+                {
+                    Tone::Caution
+                }
+                _ => Tone::Frost,
+            };
+            (ttone, false)
+        } else if link.degraded_speed {
+            (Tone::Caution, false)
+        } else {
+            (Tone::Go, false)
+        };
+        let detail = if !link.carrier {
+            "standby".to_string()
+        } else if link.kind.is_tunnel() || link.default_route {
+            link.speed_label()
+                .or_else(|| link.primary_addr().map(str::to_string))
+                .unwrap_or_else(|| "up".into())
+        } else {
+            "no route".to_string()
+        };
+        let node = map_node(&link.name, &detail, tone, dashed);
+        let nw = node.clone().upcast::<gtk::Widget>();
+        edges.borrow_mut().push(FlowEdge {
+            from: host_node.clone().upcast(),
+            to: nw.clone(),
+            from_y_frac: 0.5,
+            tone,
+            dashed,
+            arrow: false,
+        });
+        if link.default_route && link.carrier {
+            default_node = Some(nw.clone());
+        } else if link.kind.is_tunnel() && link.carrier {
+            tunnel_nodes.push((link, nw.clone(), tone));
+        }
+        mid_col.append(&node);
+    }
+    if hidden_count > 0 {
+        let more = map_node(
+            &format!("+{hidden_count} more"),
+            "collapsed",
+            Tone::Idle,
+            true,
+        );
+        mid_col.append(&more);
+    }
+
+    // Separate destinations: LAN, ISP Egress, and one card per active tunnel (zero overlap).
+    if let Some(def_w) = &default_node {
+        let (lan_tone, lan_sub) = match s.network.lan.as_ref() {
+            Some(l) if l.portal.is_captive() => (Tone::Burn, "sign in req".to_string()),
+            Some(l)
+                if l.failed() > 0
+                    || l.dns_ok == Some(false)
+                    || matches!(l.portal, PortalState::Suspected) =>
+            {
+                (Tone::Caution, "degraded".to_string())
+            }
+            _ => (
+                Tone::Go,
+                s.network
+                    .default_gateway
+                    .as_deref()
+                    .map(|g| format!("gw {g}"))
+                    .unwrap_or_else(|| "local subnet".into()),
+            ),
+        };
+        let lan_node = map_node("LAN", &lan_sub, lan_tone, false);
+        edges.borrow_mut().push(FlowEdge {
+            from: def_w.clone(),
+            to: lan_node.clone().upcast(),
+            from_y_frac: 0.35,
+            tone: lan_tone,
+            dashed: false,
+            arrow: true,
+        });
+        right_col.append(&lan_node);
+
+        let outside_n: usize = cfg.profiles.iter().map(|p| p.outside.len()).sum();
+        let captive = s.network.is_captive();
+        let isp_tone = if captive { Tone::Burn } else { Tone::Plain };
+        let isp_sub = if captive {
+            "portal blocked".into()
+        } else if outside_n > 0 {
+            format!("0.0/0 \u{b7} {outside_n} out")
+        } else {
+            "0.0/0 non-VPN".into()
+        };
+        let isp_node = map_node("ISP EGRESS", &isp_sub, isp_tone, false);
+        edges.borrow_mut().push(FlowEdge {
+            from: def_w.clone(),
+            to: isp_node.clone().upcast(),
+            from_y_frac: 0.65,
+            tone: isp_tone,
+            dashed: false,
+            arrow: true,
+        });
+        right_col.append(&isp_node);
+    }
+
+    for (link, tw, ttone) in tunnel_nodes {
+        let prof = s.profiles.iter().find(|p| {
+            p.session
+                .as_ref()
+                .is_some_and(|sess| sess.device == link.name)
+        });
+        let title = prof
+            .map(|p| format!("VPN {}", p.name))
+            .unwrap_or_else(|| format!("VPN {}", link.name));
+        let zones = if ttone == Tone::Stop {
+            "failing".into()
+        } else if ttone == Tone::Caution {
+            "degraded".into()
+        } else {
+            prof.and_then(|p| cfg.profile(&p.name))
+                .filter(|p| !p.zones.is_empty())
+                .map(|p| p.zones.join(", "))
+                .or_else(|| {
+                    s.network
+                        .resolver
+                        .links
+                        .iter()
+                        .find(|rl| rl.device == link.name && !rl.domains.is_empty())
+                        .map(|rl| rl.domains.join(" "))
+                })
+                .unwrap_or_else(|| "split tunnel".into())
+        };
+        let vpn_node = map_node(&title, &zones, ttone, false);
+        edges.borrow_mut().push(FlowEdge {
+            from: tw,
+            to: vpn_node.clone().upcast(),
+            from_y_frac: 0.5,
+            tone: ttone,
+            dashed: false,
+            arrow: true,
+        });
+        right_col.append(&vpn_node);
+    }
+    if right_col.first_child().is_none() {
+        right_col.append(&map_node("OFFLINE", "no active route", Tone::Stop, true));
+    }
+
+    cols.append(&left_wrap);
+    cols.append(&mid_wrap);
+    cols.append(&right_wrap);
+    let (
+        mut has_go,
+        mut has_frost,
+        mut has_plain,
+        mut has_caution,
+        mut has_burn,
+        mut has_stop,
+        mut has_dashed,
+    ) = (false, false, false, false, false, false, false);
+    for e in edges.borrow().iter() {
+        if e.dashed {
+            has_dashed = true;
+        } else {
+            match e.tone {
+                Tone::Go => has_go = true,
+                Tone::Frost => has_frost = true,
+                Tone::Plain => has_plain = true,
+                Tone::Caution => has_caution = true,
+                Tone::Burn => has_burn = true,
+                Tone::Stop => has_stop = true,
+                _ => {}
+            }
+        }
+    }
+    let mut legend_items: Vec<(&str, Tone, bool)> = vec![];
+    if has_go {
+        legend_items.push(("Link ok", Tone::Go, false));
+    }
+    if has_frost {
+        legend_items.push(("VPN ok", Tone::Frost, false));
+    }
+    if has_plain {
+        legend_items.push(("ISP egress", Tone::Plain, false));
+    }
+    if has_caution {
+        legend_items.push(("Degraded", Tone::Caution, false));
+    }
+    if has_burn {
+        legend_items.push(("Portal", Tone::Burn, false));
+    }
+    if has_stop {
+        legend_items.push(("Failing", Tone::Stop, false));
+    }
+    if has_dashed {
+        legend_items.push(("Standby", Tone::Idle, true));
+    }
+    well.append(&kit::flow_canvas(&cols, edges));
+    if !legend_items.is_empty() {
+        well.append(&kit::legend_bar(&legend_items));
+    }
     content.append(&well);
 
-    // On-demand ISP egress reveal strip.
-    let egress = card(&[]);
-    egress.append(&heading(
+    // Public egress card with dynamic state badge.
+    let revealed = d.egress_ip();
+    let pending = d.egress_pending();
+    let (eb_txt, eb_tone) = if revealed.is_some() {
+        ("REVEALED", Tone::Caution)
+    } else if pending {
+        ("LOADING", Tone::Frost)
+    } else {
+        ("REDACTED", Tone::Idle)
+    };
+    let egress = kit::card(
+        Some(eb_tone),
+        if revealed.is_some() {
+            Emphasis::Outline
+        } else {
+            Emphasis::Quiet
+        },
+    );
+    let eb = kit::badge(eb_txt, eb_tone);
+    egress.append(&kit::heading(
         "PUBLIC EGRESS (NON-VPN)",
-        "REDACTED BY DEFAULT",
+        Some(eb.upcast_ref()),
         None,
     ));
     let erow = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let ip_text = d
-        .egress_ip()
+    let ip_text = revealed
+        .clone()
+        .or_else(|| pending.then(|| "Fetching egress IP...".into()))
         .unwrap_or_else(|| "Hidden until revealed".into());
-    let lbl = label(&ip_text, &["mono", "bright"]);
+    let lbl = kit::label(&ip_text, &["mono", "bright"]);
     lbl.set_hexpand(true);
     erow.append(&lbl);
     if s.network.egress_configured {
-        let btn = gtk::Button::with_label(if d.egress_ip().is_some() {
+        let btn = gtk::Button::with_label(if revealed.is_some() || pending {
             "Hide"
         } else {
             "Reveal"
         });
         btn.set_widget_name("map:egress");
         btn.set_focus_on_click(false);
+        btn.set_sensitive(d.is_online());
         btn.add_css_class("flat-chip");
         let bd = d.clone();
         btn.connect_clicked(move |_| bd.toggle_egress_reveal());
         erow.append(&btn);
     } else {
-        erow.append(&label("set network.egress_url", &["dim", "mono"]));
+        erow.append(&kit::label(
+            "set network.egress_url",
+            &["dim", "mono", "k-sub"],
+        ));
     }
     egress.append(&erow);
     for p in &cfg.profiles {
         for o in &p.outside {
-            egress.append(&wrapped(
+            egress.append(&kit::wrapped(
                 &format!("Outside {}: {} ({})", p.name, o.host, o.note),
-                &["caution", "reason", "mono"],
+                &["k-caution", "reason", "mono"],
             ));
         }
     }
     content.append(&egress);
 
-    // Configured LAN peers with live probe status when matched.
+    // Configured LAN peers matched against IP or hostname probes.
     if !cfg.network.peers.is_empty() {
-        let pc = card(&[]);
-        pc.append(&heading("LAN PEERS", "CONFIGURED", None));
+        let pc = kit::card(None, Emphasis::Quiet);
+        let pb = kit::badge(&format!("{} peers", cfg.network.peers.len()), Tone::Idle);
+        pc.append(&kit::heading("LAN PEERS", Some(pb.upcast_ref()), None));
         for peer in &cfg.network.peers {
-            let matched = s.network.lan.as_ref().and_then(|lan| {
-                lan.probes.iter().find(|pr| {
-                    pr.target
-                        .split(':')
-                        .next()
-                        .is_some_and(|h| h.eq_ignore_ascii_case(&peer.host))
-                })
-            });
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            let name = label(&peer.name, &["bright", "mono"]);
-            row.append(&name);
-            let mut sub = peer.host.clone();
-            if !peer.note.is_empty() {
-                sub.push_str(&format!(" \u{b7} {}", peer.note));
-            }
-            let detail = label(&sub, &["dim", "mono"]);
-            detail.set_hexpand(true);
-            row.append(&detail);
-            if let Some(pr) = matched {
-                let txt = if pr.ok {
-                    format!("{} ms \u{2713}", pr.ms)
-                } else {
-                    "down \u{2717}".into()
-                };
-                row.append(&label(&txt, &["mono", if pr.ok { "go" } else { "stop" }]));
-            }
-            pc.append(&row);
+            let matched = view::probe_for_peer(peer, s.network.lan.as_ref());
+            let (mark, right, rt_tone) = match matched {
+                Some(pr) if pr.ok => (Mark::Ok, format!("{} ms", pr.ms), Some(Tone::Go)),
+                Some(_) => (Mark::Fail, "down".into(), Some(Tone::Stop)),
+                None => (Mark::Note, "unchecked".into(), None),
+            };
+            let text = if peer.note.is_empty() {
+                format!("{} ({})", peer.name, peer.host)
+            } else {
+                format!("{} \u{b7} {} ({})", peer.name, peer.host, peer.note)
+            };
+            pc.append(&kit::mark_row(mark, &text, &right, rt_tone));
         }
         content.append(&pc);
     }
 
-    // Live Resolver & Route Table.
-    let rc = card(&[]);
-    rc.append(&heading(
+    // Aligned Resolver & Routes grid (no space-padded strings).
+    let rc = kit::card(None, Emphasis::Quiet);
+    let rmode = if s.network.resolver.mode.is_empty() {
+        "UNKNOWN".to_string()
+    } else {
+        s.network.resolver.mode.to_uppercase()
+    };
+    let rb = kit::badge(&rmode, Tone::Frost);
+    rc.append(&kit::heading(
         "RESOLVER & ROUTES",
-        &s.network.resolver.mode.to_uppercase(),
+        Some(rb.upcast_ref()),
         None,
     ));
+    let mut rows: Vec<Vec<gtk::Widget>> = vec![];
     for rl in &s.network.resolver.links {
-        let servers = if rl.servers.is_empty() {
-            "-".to_string()
-        } else {
-            rl.servers.join(",")
-        };
-        let domains = if rl.domains.is_empty() {
+        let scope = if rl.domains.is_empty() {
             if rl.default_route {
-                "default".to_string()
+                "default DNS".into()
             } else {
-                "-".to_string()
+                "link DNS".into()
             }
         } else {
             rl.domains.join(" ")
         };
-        let line = format!("{:<8} dns={servers}  domains={domains}", rl.device);
-        rc.append(&wrapped(&line, &["mono", "reason"]));
+        let via = if rl.servers.is_empty() {
+            "-".into()
+        } else {
+            rl.servers.join(", ")
+        };
+        let c0 = kit::ellipsized(
+            &scope,
+            &["k-table-cell", "bright", "mono"],
+            gtk::pango::EllipsizeMode::End,
+        );
+        c0.set_hexpand(true);
+        let c1 = kit::ellipsized(
+            &rl.device,
+            &["k-table-cell", "k-frost", "mono"],
+            gtk::pango::EllipsizeMode::End,
+        );
+        let c2 = kit::ellipsized(
+            &via,
+            &["k-table-cell", "dim", "mono"],
+            gtk::pango::EllipsizeMode::End,
+        );
+        c2.set_hexpand(true);
+        rows.push(vec![c0.upcast(), c1.upcast(), c2.upcast()]);
     }
-    for rt in s.network.routes.iter().take(12) {
-        let gw = rt
+    for rt in s.network.routes.iter().take(10) {
+        let c0 = kit::ellipsized(
+            &rt.dst,
+            &["k-table-cell", "mono"],
+            gtk::pango::EllipsizeMode::End,
+        );
+        c0.set_hexpand(true);
+        let c1 = kit::ellipsized(
+            &rt.device,
+            &["k-table-cell", "dim", "mono"],
+            gtk::pango::EllipsizeMode::End,
+        );
+        let via = rt
             .gateway
             .as_deref()
-            .map(|g| format!(" via {g}"))
-            .unwrap_or_default();
-        rc.append(&label(
-            &format!("{} -> {}{} (m{})", rt.dst, rt.device, gw, rt.metric),
+            .map(|g| format!("via {g} (m{})", rt.metric))
+            .unwrap_or_else(|| format!("link (m{})", rt.metric));
+        let c2 = kit::ellipsized(
+            &via,
+            &["k-table-cell", "dim", "mono"],
+            gtk::pango::EllipsizeMode::End,
+        );
+        c2.set_hexpand(true);
+        rows.push(vec![c0.upcast(), c1.upcast(), c2.upcast()]);
+    }
+    if rows.is_empty() {
+        rc.append(&kit::label(
+            "No routes or link resolvers recorded.",
             &["dim", "mono"],
+        ));
+    } else {
+        rc.append(&kit::table_grid(
+            &["SCOPE / DST", "IFACE", "VIA / DNS"],
+            rows,
         ));
     }
     content.append(&rc);
 }
 
-fn draw_map_topology(
-    area: &gtk::DrawingArea,
-    cr: &gtk::cairo::Context,
-    w: f64,
-    h: f64,
-    s: &Snapshot,
-    cfg: &Config,
-) {
-    let ink = bar_anchor::look::Ink::of(area);
-    let set = |c: (f64, f64, f64), a: f64| cr.set_source_rgba(c.0, c.1, c.2, a);
-    let rrect = |cr: &gtk::cairo::Context, x: f64, y: f64, rw: f64, rh: f64, r: f64| {
-        let d = std::f64::consts::PI / 180.0;
-        cr.new_sub_path();
-        cr.arc(x + rw - r, y + r, r, -90.0 * d, 0.0);
-        cr.arc(x + rw - r, y + rh - r, r, 0.0, 90.0 * d);
-        cr.arc(x + r, y + rh - r, r, 90.0 * d, 180.0 * d);
-        cr.arc(x + r, y + r, r, 180.0 * d, 270.0 * d);
-        cr.close_path();
+fn split_error(err: Option<&str>, long_right: &str, empty_right: &str) -> (String, Option<String>) {
+    let Some(e) = err.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (empty_right.to_string(), None);
     };
-
-    // Host core box on left.
-    let host_x = 8.0;
-    let host_w = (w * 0.24).clamp(78.0, 118.0);
-    let host_y = h * 0.26;
-    let host_h = h * 0.48;
-    rrect(cr, host_x, host_y, host_w, host_h, 8.0);
-    set(ink.tile, 1.0);
-    let _ = cr.fill_preserve();
-    set(ink.border, 1.0);
-    cr.set_line_width(1.2);
-    let _ = cr.stroke();
-    set(ink.bright, 1.0);
-    cr.set_font_size(10.0);
-    cr.move_to(host_x + 8.0, host_y + 20.0);
-    let _ = cr.show_text("HOST");
-    set(ink.frost, 1.0);
-    cr.set_font_size(8.5);
-    cr.move_to(host_x + 8.0, host_y + 36.0);
-    let mode = if s.network.resolver.mode.is_empty() {
-        "resolver"
+    if e.chars().count() > 16 {
+        (long_right.to_string(), Some(e.to_string()))
     } else {
-        &s.network.resolver.mode
-    };
-    let _ = cr.show_text(&format!("dns: {mode}"));
-    set(ink.dim, 1.0);
-    cr.move_to(host_x + 8.0, host_y + 52.0);
-    let _ = cr.show_text(&format!("{} links", s.network.links.len()));
-    cr.move_to(host_x + 8.0, host_y + 66.0);
-    let _ = cr.show_text(&format!("{} routes", s.network.routes.len()));
-
-    // Center column: up to 4 interfaces.
-    let mid_x = host_x + host_w + 20.0;
-    let mid_w = (w * 0.30).clamp(96.0, 145.0);
-    let shown: Vec<_> = s.network.links.iter().take(4).collect();
-    let count = shown.len().max(1);
-    let gap = 8.0;
-    let box_h = ((h - 20.0) - gap * (count as f64 - 1.0)) / count as f64;
-    let dst_x = mid_x + mid_w + 22.0;
-    let dst_w = (w - dst_x - 8.0).max(80.0);
-
-    for (i, link) in shown.iter().enumerate() {
-        let y = 10.0 + i as f64 * (box_h + gap);
-        let cy = y + box_h * 0.5;
-        let accent = if link.kind.is_tunnel() && link.carrier {
-            ink.frost
-        } else if link.degraded_speed {
-            ink.caution
-        } else if link.carrier {
-            ink.go
-        } else {
-            ink.idle
-        };
-        // Host -> interface spline.
-        cr.set_line_width(if link.carrier { 1.8 } else { 1.0 });
-        set(accent, if link.carrier { 0.85 } else { 0.35 });
-        cr.move_to(host_x + host_w, host_y + host_h * 0.5);
-        cr.curve_to(
-            host_x + host_w + 10.0,
-            host_y + host_h * 0.5,
-            mid_x - 10.0,
-            cy,
-            mid_x,
-            cy,
-        );
-        let _ = cr.stroke();
-
-        rrect(cr, mid_x, y, mid_w, box_h, 7.0);
-        set(ink.panel, 0.95);
-        let _ = cr.fill_preserve();
-        set(accent, if link.carrier { 0.85 } else { 0.45 });
-        cr.set_line_width(1.2);
-        let _ = cr.stroke();
-        set(ink.bright, 1.0);
-        cr.set_font_size(9.5);
-        cr.move_to(mid_x + 7.0, y + 15.0);
-        let _ = cr.show_text(&link.name);
-        set(ink.dim, 1.0);
-        cr.set_font_size(7.8);
-        cr.move_to(mid_x + 7.0, y + 27.0);
-        let detail = link
-            .speed_label()
-            .or_else(|| link.primary_addr().map(str::to_string))
-            .unwrap_or_else(|| link.oper.as_str().to_string());
-        let _ = cr.show_text(&detail);
-
-        // Right-side destination spline & label for active links.
-        if link.carrier {
-            let (dy, dlabel, dsub, dcol) = if link.kind.is_tunnel() {
-                let zones = s
-                    .profiles
-                    .iter()
-                    .find(|p| {
-                        p.session
-                            .as_ref()
-                            .is_some_and(|sess| sess.device == link.name)
-                    })
-                    .and_then(|p| cfg.profile(&p.name))
-                    .filter(|p| !p.zones.is_empty())
-                    .map(|p| p.zones.join(", "))
-                    .or_else(|| {
-                        s.network
-                            .resolver
-                            .links
-                            .iter()
-                            .find(|rl| rl.device == link.name && !rl.domains.is_empty())
-                            .map(|rl| rl.domains.join(" "))
-                    })
-                    .unwrap_or_else(|| "split tunnel".into());
-                (h * 0.68, "VPN ZONES", zones, ink.frost)
-            } else if link.default_route {
-                (
-                    h * 0.24,
-                    "LAN + ISP EGRESS",
-                    s.network
-                        .default_gateway
-                        .clone()
-                        .unwrap_or_else(|| "default route".into()),
-                    ink.go,
-                )
-            } else {
-                continue;
-            };
-            cr.set_line_width(1.8);
-            set(dcol, 0.82);
-            cr.move_to(mid_x + mid_w, cy);
-            cr.curve_to(mid_x + mid_w + 11.0, cy, dst_x - 11.0, dy, dst_x, dy);
-            let _ = cr.stroke();
-            let dh = (h * 0.34).min(58.0);
-            rrect(cr, dst_x, dy - dh * 0.5, dst_w, dh, 7.0);
-            set(ink.tile, 0.95);
-            let _ = cr.fill_preserve();
-            set(dcol, 0.72);
-            cr.set_line_width(1.1);
-            let _ = cr.stroke();
-            set(dcol, 1.0);
-            cr.set_font_size(8.6);
-            cr.move_to(dst_x + 7.0, dy - 4.0);
-            let _ = cr.show_text(dlabel);
-            set(ink.fg, 0.92);
-            cr.set_font_size(7.6);
-            cr.move_to(dst_x + 7.0, dy + 10.0);
-            let clipped: String = dsub.chars().take(24).collect();
-            let _ = cr.show_text(&clipped);
-        }
+        (e.to_string(), None)
     }
 }
 
-/// Renders LAN probes, PHY link counters, and global `systemd-resolved` state
-/// at the top of `Checks`.
-pub fn checks_network_cards(s: &Snapshot) -> Vec<gtk::Box> {
-    let mut out = vec![];
+type CheckRowItem = (Mark, String, String, Option<Tone>, Option<String>);
+
+/// Renders a top-priority failure/trouble summary card when anything fails on `Checks`.
+pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
+    let mut rows: Vec<CheckRowItem> = vec![];
     if let Some(lan) = &s.network.lan {
-        let c = card(&[]);
-        c.append(&heading("LAN & PORTAL PROBES", "ACTIVE LINK", None));
-        if let Some(ms) = lan.portal_ms {
-            let txt = match &lan.portal {
-                PortalState::Clear => format!("captive portal check clear ({ms} ms)"),
-                PortalState::Suspected => format!("portal check unexpected response ({ms} ms)"),
-                PortalState::Captive { portal_host } => {
-                    format!("captive portal intercepted ({portal_host})")
+        match &lan.portal {
+            PortalState::Captive { portal_host } => rows.push((
+                Mark::Fail,
+                format!("Captive portal ({portal_host})"),
+                "sign in".into(),
+                Some(Tone::Burn),
+                None,
+            )),
+            PortalState::Suspected => rows.push((
+                Mark::Warn,
+                "Portal check returned unexpected response".into(),
+                "check".into(),
+                Some(Tone::Caution),
+                None,
+            )),
+            PortalState::Clear => {}
+        }
+        if lan.dns_ok == Some(false) {
+            rows.push((
+                Mark::Fail,
+                "Gateway DNS port 53 unreachable".into(),
+                "fail".into(),
+                Some(Tone::Stop),
+                None,
+            ));
+        }
+        for pr in lan.probes.iter().filter(|p| !p.ok) {
+            let name = view::probe_display_name(&pr.target, &cfg.network.peers);
+            let (right, detail) = split_error(pr.error.as_deref(), "failed", "no answer");
+            rows.push((
+                Mark::Fail,
+                format!("LAN {name}"),
+                right,
+                Some(Tone::Stop),
+                detail,
+            ));
+        }
+    }
+    for p in s.profiles.iter().filter(|p| p.phase != Phase::Off) {
+        if let Some(ch) = &p.checks {
+            if let Some(d) = &ch.no_device {
+                rows.push((
+                    Mark::Fail,
+                    format!("{}: missing interface {d}", p.name),
+                    "fail".into(),
+                    Some(Tone::Stop),
+                    None,
+                ));
+            }
+            for pr in &ch.probes {
+                if pr.bypasses(&ch.device) {
+                    rows.push((
+                        Mark::Warn,
+                        format!("{}: {} bypassed {}", p.name, pr.target, ch.device),
+                        pr.via.clone().unwrap_or_else(|| "other".into()),
+                        Some(Tone::Caution),
+                        None,
+                    ));
+                } else if !pr.ok {
+                    let (right, detail) = split_error(pr.error.as_deref(), "failed", "no answer");
+                    rows.push((
+                        Mark::Fail,
+                        format!("{}: {}", p.name, pr.target),
+                        right,
+                        Some(Tone::Stop),
+                        detail,
+                    ));
                 }
-            };
-            c.append(&label(
-                &txt,
-                &[
-                    "mono",
-                    if matches!(lan.portal, PortalState::Clear) {
-                        "go"
-                    } else {
-                        "burn"
-                    },
-                ],
-            ));
+            }
+            for m in &ch.dns_missing {
+                rows.push((
+                    Mark::Warn,
+                    format!("{}: missing {m}", p.name),
+                    "DNS".into(),
+                    Some(Tone::Caution),
+                    None,
+                ));
+            }
+            if let Some(e) = &ch.dns_error {
+                let (right, detail) = split_error(Some(e), "error", "error");
+                rows.push((
+                    Mark::Fail,
+                    format!("{}: DNS error", p.name),
+                    right,
+                    Some(Tone::Stop),
+                    detail,
+                ));
+            }
         }
-        if let (Some(ok), Some(ms)) = (lan.dns_ok, lan.dns_ms) {
-            c.append(&label(
-                &format!(
-                    "gateway DNS port 53: {} ({ms} ms)",
-                    if ok { "ok" } else { "unreachable" }
-                ),
-                &["mono", if ok { "go" } else { "stop" }],
-            ));
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let c = kit::card(Some(Tone::Stop), Emphasis::Tint);
+    let badge = kit::badge(&format!("{} FAILING", rows.len()), Tone::Stop);
+    c.append(&kit::heading(
+        "NEEDS ATTENTION",
+        Some(badge.upcast_ref()),
+        Some(Tone::Stop),
+    ));
+    for (m, text, right, rt, detail) in rows {
+        c.append(&kit::mark_row_detail(
+            m,
+            &text,
+            &right,
+            rt,
+            detail.as_deref(),
+        ));
+    }
+    Some(c)
+}
+
+/// Unified Live Probe Matrix card using `kit::mark_row_detail` across VPN, LAN, and portal checks.
+pub fn checks_probe_matrix(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
+    let mut total = 0usize;
+    let mut ok_count = 0usize;
+    let mut sections: Vec<(&str, Vec<CheckRowItem>)> = vec![];
+
+    let mut vpn_rows = vec![];
+    for p in s.profiles.iter().filter(|p| p.phase != Phase::Off) {
+        if let Some(ch) = &p.checks {
+            for pr in &ch.probes {
+                total += 1;
+                let bypass = pr.bypasses(&ch.device);
+                if pr.ok && !bypass {
+                    ok_count += 1;
+                }
+                let mark = if bypass {
+                    Mark::Warn
+                } else if pr.ok {
+                    Mark::Ok
+                } else {
+                    Mark::Fail
+                };
+                let (right, detail) = if bypass {
+                    (
+                        format!("via {}", pr.via.as_deref().unwrap_or("other")),
+                        None,
+                    )
+                } else if pr.ok {
+                    (format!("{} ms \u{b7} {}", pr.ms, ch.device), None)
+                } else {
+                    split_error(pr.error.as_deref(), "failed", "no answer")
+                };
+                let rt = if bypass {
+                    Some(Tone::Caution)
+                } else if pr.ok {
+                    Some(Tone::Go)
+                } else {
+                    Some(Tone::Stop)
+                };
+                vpn_rows.push((mark, pr.target.clone(), right, rt, detail));
+            }
         }
-        for pr in &lan.probes {
-            let status = if pr.ok {
-                format!("\u{2713} {}  {} ms", pr.target, pr.ms)
-            } else {
-                format!(
-                    "\u{2717} {}  {}",
-                    pr.target,
-                    pr.error.as_deref().unwrap_or("no answer")
-                )
-            };
-            c.append(&label(
-                &status,
-                &["mono", if pr.ok { "go" } else { "stop" }],
-            ));
-        }
-        out.push(c);
+    }
+    if !vpn_rows.is_empty() {
+        sections.push(("VPN", vpn_rows));
     }
 
+    if let Some(lan) = &s.network.lan {
+        let mut lan_rows = vec![];
+        for pr in &lan.probes {
+            total += 1;
+            if pr.ok {
+                ok_count += 1;
+            }
+            let name = view::probe_display_name(&pr.target, &cfg.network.peers);
+            let label = if name != view::probe_host(&pr.target) {
+                format!("{name} ({})", view::probe_host(&pr.target))
+            } else {
+                pr.target.clone()
+            };
+            let (right, detail) = if pr.ok {
+                (format!("{} ms", pr.ms), None)
+            } else {
+                split_error(pr.error.as_deref(), "failed", "no answer")
+            };
+            lan_rows.push((
+                if pr.ok { Mark::Ok } else { Mark::Fail },
+                label,
+                right,
+                Some(if pr.ok { Tone::Go } else { Tone::Stop }),
+                detail,
+            ));
+        }
+        if !lan_rows.is_empty() {
+            sections.push(("LAN & HOMELAB", lan_rows));
+        }
+
+        let mut net_rows = vec![];
+        if let Some(ms) = lan.portal_ms {
+            total += 1;
+            let clear = matches!(lan.portal, PortalState::Clear);
+            if clear {
+                ok_count += 1;
+            }
+            let (mark, txt, right, rt) = match &lan.portal {
+                PortalState::Clear => (
+                    Mark::Ok,
+                    "Captive portal check".into(),
+                    format!("{ms} ms"),
+                    Some(Tone::Go),
+                ),
+                PortalState::Suspected => (
+                    Mark::Warn,
+                    "Portal check unexpected".into(),
+                    format!("{ms} ms"),
+                    Some(Tone::Caution),
+                ),
+                PortalState::Captive { portal_host } => (
+                    Mark::Fail,
+                    format!("Portal ({portal_host})"),
+                    "intercepted".into(),
+                    Some(Tone::Burn),
+                ),
+            };
+            net_rows.push((mark, txt, right, rt, None));
+        }
+        if let (Some(ok), Some(ms)) = (lan.dns_ok, lan.dns_ms) {
+            total += 1;
+            if ok {
+                ok_count += 1;
+            }
+            net_rows.push((
+                if ok { Mark::Ok } else { Mark::Fail },
+                "Gateway DNS port 53".into(),
+                if ok {
+                    format!("{ms} ms")
+                } else {
+                    "unreachable".into()
+                },
+                Some(if ok { Tone::Go } else { Tone::Stop }),
+                None,
+            ));
+        }
+        if !net_rows.is_empty() {
+            sections.push(("INTERNET & PORTAL", net_rows));
+        }
+    }
+
+    if total == 0 {
+        return None;
+    }
+    let all_ok = ok_count == total;
+    let btone = if all_ok { Tone::Go } else { Tone::Caution };
+    let c = kit::card(Some(btone), Emphasis::Quiet);
+    let badge = kit::badge(&format!("{ok_count}/{total} OK"), btone);
+    c.append(&kit::heading(
+        "PROBE MATRIX",
+        Some(badge.upcast_ref()),
+        None,
+    ));
+    for (title, rows) in sections {
+        c.append(&kit::section_kicker(title));
+        for (m, text, right, rt, detail) in rows {
+            c.append(&kit::mark_row_detail(
+                m,
+                &text,
+                &right,
+                rt,
+                detail.as_deref(),
+            ));
+        }
+    }
+    Some(c)
+}
+
+/// Structured PHY link counters card (`kit::kv` rows so nothing truncates).
+pub fn checks_counters_card(s: &Snapshot) -> Option<gtk::Box> {
     let phys: Vec<_> = s
         .network
         .links
         .iter()
         .filter(|l| l.kind.is_physical() || l.kind.is_tunnel())
         .collect();
-    if !phys.is_empty() {
-        let c = card(&[]);
-        c.append(&heading("LINK COUNTERS & PHY", "SYSFS", None));
-        for l in phys {
-            let spd = l.speed_label().unwrap_or_else(|| l.oper.as_str().into());
-            let max = l
-                .max_speed_mbps
-                .map(|m| format!(" (max {m})"))
-                .unwrap_or_default();
-            c.append(&label(
-                &format!(
-                    "{}  {spd}{max}  mtu {}  err {}/{}  drop {} ({}/m)",
-                    l.name,
-                    l.mtu,
-                    l.counters.rx_errors,
-                    l.counters.tx_errors,
-                    l.counters.rx_dropped,
-                    l.counters.rx_dropped_per_min,
-                ),
-                &["mono", if l.degraded_speed { "caution" } else { "fg" }],
-            ));
-            c.append(&label(
-                &format!(
-                    "  rx {} / tx {}",
+    if phys.is_empty() {
+        return None;
+    }
+    let c = kit::card(None, Emphasis::Quiet);
+    let badge = kit::badge("SYSFS", Tone::Idle);
+    c.append(&kit::heading(
+        "PHY & LINK COUNTERS",
+        Some(badge.upcast_ref()),
+        None,
+    ));
+    for l in phys {
+        c.append(&kit::section_kicker(&l.name.to_uppercase()));
+        let spd = match (l.speed_label(), l.max_speed_mbps) {
+            (Some(cur), Some(max)) => format!("{cur} (max {max})"),
+            (Some(cur), None) => cur,
+            _ => l.oper.as_str().into(),
+        };
+        let err_total = l.counters.rx_errors + l.counters.tx_errors;
+        let drop_rate = l.counters.rx_dropped_per_min;
+        let rows = [
+            (
+                "Link / MTU",
+                format!("{spd} \u{b7} mtu {}", l.mtu),
+                l.degraded_speed.then_some(Tone::Caution),
+            ),
+            (
+                "RX / TX",
+                format!(
+                    "{} / {}",
                     bytes(l.counters.rx_bytes as f64),
                     bytes(l.counters.tx_bytes as f64)
                 ),
-                &["dim", "mono"],
-            ));
-        }
-        out.push(c);
+                None,
+            ),
+            (
+                "Errors (rx/tx)",
+                format!("{} / {}", l.counters.rx_errors, l.counters.tx_errors),
+                (err_total > 0).then_some(Tone::Stop),
+            ),
+            (
+                "RX dropped",
+                format!("{} ({drop_rate}/min)", l.counters.rx_dropped),
+                (drop_rate > 0).then_some(Tone::Caution),
+            ),
+        ];
+        c.append(&kit::kv(&rows));
     }
-    out
+    Some(c)
 }
 
-/// Additional Doctor card covering network backend, LLMNR, and legacy udev hook overlap.
-pub fn doctor_network_card(s: &Snapshot, cfg: &Config) -> gtk::Box {
-    let c = card(&[]);
-    c.append(&heading(
-        "NETWORK STACK",
-        &s.network.backend.to_uppercase(),
+/// Structured `systemd-resolved` summary card (`kit::kv`).
+pub fn checks_resolved_card(s: &Snapshot) -> gtk::Box {
+    let r = &s.network.resolver;
+    let c = kit::card(None, Emphasis::Quiet);
+    let mode_lbl = if r.mode.is_empty() {
+        "unknown"
+    } else {
+        &r.mode
+    };
+    let badge = kit::badge(&mode_lbl.to_uppercase(), Tone::Frost);
+    c.append(&kit::heading(
+        "SYSTEMD-RESOLVED",
+        Some(badge.upcast_ref()),
         None,
     ));
-    c.append(&label(
-        &format!(
-            "resolver: {}  LLMNR={}  mDNS={}",
-            if s.network.resolver.mode.is_empty() {
-                "unknown"
-            } else {
-                &s.network.resolver.mode
-            },
-            s.network.resolver.llmnr_global.as_deref().unwrap_or("-"),
-            s.network.resolver.mdns_global.as_deref().unwrap_or("-"),
+    let mut rows: Vec<(&str, String, Option<Tone>)> = vec![(
+        "LLMNR / mDNS",
+        format!(
+            "{} / {}",
+            r.llmnr_global.as_deref().unwrap_or("-"),
+            r.mdns_global.as_deref().unwrap_or("-")
         ),
-        &["mono", "fg"],
-    ));
-    c.append(&label(
-        &format!(
-            "wi-fi backend: {}  egress_url: {}",
-            if s.network.wifi.backend.is_empty() {
-                "none"
+        None,
+    )];
+    if !r.fallback_servers.is_empty() {
+        rows.push(("Fallback", r.fallback_servers.join(", "), None));
+    }
+    for rl in &r.links {
+        let srv = if rl.servers.is_empty() {
+            "-".into()
+        } else {
+            rl.servers.join(", ")
+        };
+        let dom = if rl.domains.is_empty() {
+            if rl.default_route {
+                " (+DR)".into()
             } else {
-                &s.network.wifi.backend
-            },
-            if s.network.egress_configured {
-                "configured"
-            } else {
-                "not set"
+                String::new()
             }
-        ),
-        &["dim", "mono"],
+        } else {
+            format!(" ({})", rl.domains.join(" "))
+        };
+        rows.push((
+            rl.device.as_str(),
+            format!("{srv}{dom}"),
+            (!rl.default_route && !rl.domains.is_empty()).then_some(Tone::Frost),
+        ));
+    }
+    c.append(&kit::kv(&rows));
+    c
+}
+
+/// Interactive `tablet why <host>` trace card rendered at the bottom of `Checks`.
+pub fn checks_why_card(d: &Rc<Board>) -> gtk::Box {
+    let c = kit::card(None, Emphasis::Quiet);
+    let badge = kit::badge("6-STAGE", Tone::Frost);
+    c.append(&kit::heading(
+        "TRACE HOST (WHY)",
+        Some(badge.upcast_ref()),
+        None,
     ));
+
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let entry = gtk::Entry::new();
+    entry.set_widget_name("checks:why:input");
+    entry.set_placeholder_text(Some("host or peer (e.g. api.corp.example.com)"));
+    entry.set_hexpand(true);
+    entry.set_text(&d.why_host());
+    let run_btn = gtk::Button::with_label("Trace");
+    run_btn.set_widget_name("checks:why:run");
+    run_btn.set_focus_on_click(false);
+    run_btn.set_sensitive(d.is_online());
+    run_btn.add_css_class("flat-chip");
+
+    let run_trace: Rc<dyn Fn()> = {
+        let bd = d.clone();
+        let ew = entry.downgrade();
+        Rc::new(move || {
+            let Some(e) = ew.upgrade() else { return };
+            let target = e.text().trim().to_string();
+            if target.is_empty() {
+                return;
+            }
+            bd.run_why(target);
+        })
+    };
+    {
+        let rt = run_trace.clone();
+        entry.connect_activate(move |_| rt());
+    }
+    {
+        let rt = run_trace;
+        run_btn.connect_clicked(move |_| rt());
+    }
+    bar.append(&entry);
+    bar.append(&run_btn);
+    c.append(&bar);
+
+    let result_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    populate_why_result(
+        &result_box,
+        d.why_trace().as_ref(),
+        d.why_at(),
+        d.why_error().as_deref(),
+        d.why_pending(),
+    );
+    c.append(&result_box);
+    d.set_why_widgets(entry, result_box);
+    c
+}
+
+/// Re-renders the `tablet why` output box in place without rebuilding `Checks`.
+pub fn populate_why_result(
+    box_: &gtk::Box,
+    trace: Option<&TraceReport>,
+    at: Option<f64>,
+    err: Option<&str>,
+    pending: bool,
+) {
+    bar_anchor::widgets::clear(box_);
+    if pending {
+        box_.append(&kit::label(
+            "Tracing route, DNS, and probe...",
+            &["dim", "mono"],
+        ));
+        return;
+    }
+    if let Some(e) = err {
+        box_.append(&kit::wrapped(e, &["k-stop", "reason", "mono"]));
+        return;
+    }
+    let Some(r) = trace else {
+        box_.append(&kit::label(
+            "Enter a host or peer to trace DNS, route, link, and reachability.",
+            &["dim", "k-sub"],
+        ));
+        return;
+    };
+    let well = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    well.add_css_class("k-well-strip");
+    let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let cmd = kit::ellipsized(
+        &format!("$ tablet why {}", r.target),
+        &["bright", "mono"],
+        gtk::pango::EllipsizeMode::End,
+    );
+    cmd.set_hexpand(true);
+    let exit_tone = match r.exit_code {
+        0 => Tone::Go,
+        75 => Tone::Caution,
+        _ => Tone::Stop,
+    };
+    hdr.append(&cmd);
+    hdr.append(&kit::badge(&format!("exit {}", r.exit_code), exit_tone));
+    well.append(&hdr);
+    let summary = match at {
+        Some(ts) => format!("{} (traced {})", r.summary, hhmm(ts)),
+        None => r.summary.clone(),
+    };
+    well.append(&kit::wrapped(&summary, &["reason"]));
+    for st in &r.stages {
+        if st.ok == Some(false) && st.detail.chars().count() > 26 {
+            well.append(&kit::mark_row_detail(
+                Mark::Fail,
+                &st.stage,
+                "failed",
+                Some(Tone::Stop),
+                Some(&st.detail),
+            ));
+        } else {
+            let m = match st.ok {
+                Some(true) => Mark::Ok,
+                Some(false) => Mark::Fail,
+                None => Mark::Note,
+            };
+            well.append(&kit::mark_row(m, &st.detail, &st.stage, None));
+        }
+    }
+    box_.append(&well);
+}
+
+/// Additional Doctor card covering network backend, resolver flags, and legacy udev hook.
+pub fn doctor_network_card(s: &Snapshot, cfg: &Config) -> gtk::Box {
+    let c = kit::card(None, Emphasis::Quiet);
+    let bk = if s.network.backend.is_empty() {
+        "UNKNOWN".to_string()
+    } else {
+        s.network.backend.to_uppercase()
+    };
+    let badge = kit::badge(&bk, Tone::Frost);
+    c.append(&kit::heading(
+        "NETWORK STACK",
+        Some(badge.upcast_ref()),
+        None,
+    ));
+    let resolver = if s.network.resolver.mode.is_empty() {
+        "unknown"
+    } else {
+        &s.network.resolver.mode
+    };
+    let wifi_bk = if s.network.wifi.backend.is_empty() {
+        "none"
+    } else {
+        &s.network.wifi.backend
+    };
+    let rows = [
+        ("Resolver", resolver.to_string(), None),
+        (
+            "LLMNR",
+            s.network
+                .resolver
+                .llmnr_global
+                .clone()
+                .unwrap_or_else(|| "-".into()),
+            None,
+        ),
+        (
+            "mDNS",
+            s.network
+                .resolver
+                .mdns_global
+                .clone()
+                .unwrap_or_else(|| "-".into()),
+            None,
+        ),
+        ("Wi-Fi backend", wifi_bk.to_string(), None),
+        (
+            "Egress check",
+            if s.network.egress_configured {
+                "configured".into()
+            } else {
+                "not set".into()
+            },
+            s.network.egress_configured.then_some(Tone::Go),
+        ),
+        (
+            "Udev DNS hook",
+            if s.network.udev_dns_hook {
+                "legacy present".into()
+            } else {
+                "absent".into()
+            },
+            s.network.udev_dns_hook.then_some(Tone::Caution),
+        ),
+    ];
+    c.append(&kit::kv(&rows));
     if s.network.udev_dns_hook && cfg.profiles.iter().any(|p| p.apply_dns) {
-        c.append(&wrapped(
+        c.append(&kit::wrapped(
             "Legacy 80-openvpn3-tun-dns.rules udev hook is still present; safe to remove after verifying native apply_dns on reconnect.",
-            &["caution", "reason"],
+            &["k-caution", "reason"],
         ));
     }
     c

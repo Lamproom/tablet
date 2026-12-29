@@ -1,12 +1,15 @@
-//! The drawer: an agent's request when one waits, then four tabs. Now has
-//! each profile's state, its traffic and the buttons that fit it; Checks
-//! has the probes, the tunnel's DNS and openvpn3's counters; Doctor has
-//! openvpn3's health; History has what happened.
+//! The drawer: an agent's request when one waits, then six tabs. Now has
+//! each profile's state, its traffic, LAN/Wi-Fi cards and the buttons that fit;
+//! Wi-Fi manages scanning and joining; Map shows interfaces, routes and DNS;
+//! Checks has the probe matrix, DNS, counters and `why`; Doctor has openvpn3 and
+//! network-stack health; History has what happened.
 
+use crate::kit::{self, Emphasis, Mark, Tone as KTone};
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{self, Close, Drawer, Opening, Options, Presence, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
-use bar_anchor::widgets::{self, Again, Footer, Header, Notice, Status, Tabs, Tone, clear};
+use bar_anchor::look::Ink;
+use bar_anchor::widgets::{self, Again, Header, Notice, Status, Tabs, Tone, clear};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
@@ -16,7 +19,8 @@ use std::time::{Duration, Instant};
 use tablet_core::config::Config;
 use tablet_core::model::{Phase, ProfileView, Snapshot};
 use tablet_core::protocol::{Event, Request};
-use tablet_core::text::{ago, bytes, rate, span, when};
+use tablet_core::route::{TraceReport, TraceStage};
+use tablet_core::text::{ago, bytes, day_heading, hhmm, rate, span, when};
 use tablet_core::view::{self, Act};
 
 pub enum Msg {
@@ -44,11 +48,19 @@ pub enum Msg {
     Egress(String),
     /// On-demand egress lookup failed; clears `egress_pending`.
     EgressFailed(String),
+    /// Interactive `tablet why` trace result tagged with request sequence.
+    WhyResult {
+        seq: u64,
+        report: Box<TraceReport>,
+    },
+    /// Interactive `tablet why` lookup failed tagged with request sequence.
+    WhyFailed {
+        seq: u64,
+        error: String,
+    },
 }
 
 const DOT: &str = "\u{25cf}";
-const OK: &str = "\u{2713}";
-const BAD: &str = "\u{2717}";
 /// Seconds of traffic the graph keeps.
 const GRAPH_SECS: usize = 60;
 /// How long a command's message stays in the notice line, and an error.
@@ -184,6 +196,17 @@ impl Tab {
         }
     }
 
+    fn slug(self) -> &'static str {
+        match self {
+            Tab::Now => "now",
+            Tab::Wifi => "wifi",
+            Tab::Map => "map",
+            Tab::Checks => "checks",
+            Tab::Doctor => "doctor",
+            Tab::History => "history",
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Tab::Now => "Now",
@@ -211,16 +234,20 @@ fn wrapped(text: &str, classes: &[&str]) -> gtk::Label {
     widgets::wrapped(text, classes, None)
 }
 
-/// Wrapped text that scrolls when there is too much of it.
-fn bounded(text: &str, classes: &[&str]) -> gtk::ScrolledWindow {
+/// Wrapped text that uses a plain label when short (avoiding ScrolledWindow
+/// min-height inflation) and scrolls only once long.
+fn bounded(text: &str, classes: &[&str]) -> gtk::Widget {
     let l = wrapped(text, classes);
     l.set_selectable(false);
+    if text.len() <= 220 && text.lines().count() <= 3 {
+        return l.upcast();
+    }
     let sw = gtk::ScrolledWindow::new();
     sw.set_hscrollbar_policy(gtk::PolicyType::Never);
     sw.set_propagate_natural_height(true);
     sw.set_max_content_height(ASK_TEXT_MAX);
     sw.set_child(Some(&l));
-    sw
+    sw.upcast()
 }
 
 /// The widget of that name under `root`.
@@ -238,97 +265,12 @@ fn named(root: &impl IsA<gtk::Widget>, name: &str) -> Option<gtk::Widget> {
     None
 }
 
-fn card(classes: &[&str]) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    b.add_css_class("card");
-    for c in classes {
-        b.add_css_class(c);
-    }
-    b
-}
-
-/// A row of a small uppercase label and something on the right.
-fn heading(left: &str, right: &str) -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    row.add_css_class("heading");
-    let l = label(left, &["t-label"]);
-    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    l.set_hexpand(true);
-    row.append(&l);
-    if !right.is_empty() {
-        row.append(&label(right, &["t-label"]));
-    }
-    row
-}
-
-/// A check line: a mark, the text, and a value on the right.
-fn mark_row(ok: Option<bool>, text: &str, right: &str) -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let (glyph, class) = match ok {
-        Some(true) => (OK, "go"),
-        Some(false) => (BAD, "stop"),
-        None => (DOT, "dim"),
-    };
-    let m = label(glyph, &["mark", class]);
-    m.set_ellipsize(gtk::pango::EllipsizeMode::None);
-    m.set_valign(gtk::Align::Start);
-    m.update_property(&[gtk::accessible::Property::Label(match ok {
-        Some(true) => "ok",
-        Some(false) => "failed",
-        None => "note",
-    })]);
-    row.append(&m);
-    let t = label(text, &[]);
-    t.set_hexpand(true);
-    t.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    t.set_tooltip_text(Some(text));
-    row.append(&t);
-    if !right.is_empty() {
-        let r = label(right, &["dim", "num"]);
-        r.set_xalign(1.0);
-        row.append(&r);
-    }
-    row
-}
-
-/// A probe: its whole target on one line, what is wrong with it under that.
-fn probe_row(p: &tablet_core::checks::Probe, device: &str) -> gtk::Box {
-    let around = p.bypasses(device);
-    let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let ms = if p.ok {
-        format!("{} ms", p.ms)
-    } else {
-        String::new()
-    };
-    b.append(&mark_row(
-        if around { None } else { Some(p.ok) },
-        &p.target,
-        &ms,
-    ));
-    let why = if around {
-        Some(format!(
-            "answered through {}, not {device}",
-            p.via.as_deref().unwrap_or("another interface")
-        ))
-    } else if p.ok {
-        None
-    } else {
-        Some(p.error.clone().unwrap_or_else(|| "no answer".into()))
-    };
-    if let Some(w) = why {
-        let l = wrapped(&w, &["reason", if around { "caution" } else { "stop" }]);
-        l.set_margin_start(20);
-        b.append(&l);
-    }
-    b
-}
-
-fn phase_class(p: Phase) -> &'static str {
+fn phase_tone(p: Phase) -> KTone {
     match p {
-        Phase::Held => "frost",
-        Phase::Off => "idle",
-        Phase::Starting | Phase::Reconnecting | Phase::SignIn => "caution",
-        Phase::Stale | Phase::Failed | Phase::Dropped => "stop",
+        Phase::Held => KTone::Frost,
+        Phase::Off => KTone::Idle,
+        Phase::Starting | Phase::Reconnecting | Phase::SignIn => KTone::Caution,
+        Phase::Stale | Phase::Failed | Phase::Dropped => KTone::Stop,
     }
 }
 
@@ -439,11 +381,12 @@ pub struct Board {
 
     header: Header,
     notice: Notice,
-    footer: Footer,
+    #[cfg_attr(not(test), allow(dead_code))]
+    panel: gtk::Box,
+    footer_box: gtk::Box,
+    last_hints: RefCell<Vec<(&'static str, &'static str)>>,
     /// Daemon liveness and quiet-period ping state.
     live: Cell<Liveness>,
-    /// You are moving with Tab, so Enter is the focused button's.
-    tabbing: Cell<bool>,
     /// A rebuild took the focused button away: Enter is nobody's until you
     /// move again.
     unfocused: Cell<bool>,
@@ -459,6 +402,7 @@ pub struct Board {
     built_ask: RefCell<String>,
     ask_tickers: RefCell<Vec<Ticker>>,
     tabs: Tabs<Tab>,
+    scroll: gtk::ScrolledWindow,
     content: gtk::Box,
     tickers: RefCell<Vec<Ticker>>,
     graphs: Graphs,
@@ -467,12 +411,25 @@ pub struct Board {
     wifi_selected: RefCell<Option<String>>,
     wifi_hidden_open: Cell<bool>,
     wifi_list: RefCell<Option<gtk::Box>>,
-    wifi_radio: RefCell<Option<gtk::Button>>,
+    wifi_radio: RefCell<Option<(gtk::Switch, Rc<Cell<bool>>)>>,
+    wifi_count: RefCell<Option<gtk::Label>>,
     wifi_filter_entry: RefCell<Option<gtk::SearchEntry>>,
     wifi_pw: RefCell<Option<gtk::PasswordEntry>>,
+    wifi_pw_draft: RefCell<Option<String>>,
+    wifi_auto: RefCell<Option<gtk::CheckButton>>,
+    wifi_auto_draft: Cell<Option<bool>>,
     wifi_focus_form: Cell<bool>,
     egress_ip: RefCell<Option<String>>,
     egress_pending: Cell<bool>,
+    why_host: RefCell<String>,
+    why_trace: RefCell<Option<TraceReport>>,
+    why_at: Cell<Option<f64>>,
+    why_error: RefCell<Option<String>>,
+    why_pending: Cell<bool>,
+    why_seq: Cell<u64>,
+    why_entry: RefCell<Option<gtk::Entry>>,
+    why_result_box: RefCell<Option<gtk::Box>>,
+    checks_cards_box: RefCell<Option<gtk::Box>>,
 }
 
 impl Board {
@@ -486,23 +443,21 @@ impl Board {
         let ask = gtk::Box::new(gtk::Orientation::Vertical, 8);
         ask.set_visible(false);
 
-        let tabs = Tabs::new(&Tab::ALL.map(|t| (t, t.label())), false);
+        let tabs = Tabs::new(&Tab::ALL.map(|t| (t, t.label())), true);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        let scroll = gtk::ScrolledWindow::new();
-        scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
-        scroll.set_propagate_natural_height(true);
-        scroll.set_child(Some(&content));
+        let (scroll_overlay, scroll) = kit::scroll_body(&content);
 
-        let footer = Footer::new();
+        let footer_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        footer_box.add_css_class("footer");
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
         panel.add_css_class("panel");
         panel.append(&header.root);
         panel.append(notice.widget());
         panel.append(&ask);
         panel.append(tabs.widget());
-        panel.append(&scroll);
-        panel.append(footer.widget());
+        panel.append(&scroll_overlay);
+        panel.append(&footer_box);
         let drawer = Drawer::new(
             app,
             &panel,
@@ -539,9 +494,10 @@ impl Board {
             built: RefCell::new(String::new()),
             header,
             notice,
-            footer,
+            panel,
+            footer_box,
+            last_hints: RefCell::new(vec![]),
             live: Cell::new(Liveness::default()),
-            tabbing: Cell::new(false),
             unfocused: Cell::new(false),
             again: RefCell::new(Again::default()),
             first_press: Cell::new(None),
@@ -551,6 +507,7 @@ impl Board {
             built_ask: RefCell::new(String::new()),
             ask_tickers: RefCell::new(vec![]),
             tabs,
+            scroll,
             content,
             tickers: RefCell::new(vec![]),
             graphs: Rc::new(RefCell::new(HashMap::new())),
@@ -560,11 +517,24 @@ impl Board {
             wifi_hidden_open: Cell::new(false),
             wifi_list: RefCell::new(None),
             wifi_radio: RefCell::new(None),
+            wifi_count: RefCell::new(None),
             wifi_filter_entry: RefCell::new(None),
             wifi_pw: RefCell::new(None),
+            wifi_pw_draft: RefCell::new(None),
+            wifi_auto: RefCell::new(None),
+            wifi_auto_draft: Cell::new(None),
             wifi_focus_form: Cell::new(false),
             egress_ip: RefCell::new(None),
             egress_pending: Cell::new(false),
+            why_host: RefCell::new(String::new()),
+            why_trace: RefCell::new(None),
+            why_at: Cell::new(None),
+            why_error: RefCell::new(None),
+            why_pending: Cell::new(false),
+            why_seq: Cell::new(0),
+            why_entry: RefCell::new(None),
+            why_result_box: RefCell::new(None),
+            checks_cards_box: RefCell::new(None),
         });
         d.connect();
         d
@@ -595,7 +565,6 @@ impl Board {
         let w = Rc::downgrade(self);
         self.drawer.on_close(move |_| {
             if let Some(d) = w.upgrade() {
-                d.tabbing.set(false);
                 d.unfocused.set(false);
                 d.again.borrow_mut().reset();
                 d.since.borrow_mut().clear();
@@ -606,9 +575,21 @@ impl Board {
                 d.wifi_hidden_open.set(false);
                 d.wifi_list.borrow_mut().take();
                 d.wifi_radio.borrow_mut().take();
+                d.wifi_count.borrow_mut().take();
                 d.wifi_filter_entry.borrow_mut().take();
                 d.wifi_pw.borrow_mut().take();
+                d.wifi_pw_draft.borrow_mut().take();
+                d.wifi_auto.borrow_mut().take();
+                d.wifi_auto_draft.set(None);
                 d.wifi_focus_form.set(false);
+                d.why_seq.set(d.why_seq.get().wrapping_add(1));
+                d.why_entry.borrow_mut().take();
+                d.why_result_box.borrow_mut().take();
+                d.checks_cards_box.borrow_mut().take();
+                d.why_trace.borrow_mut().take();
+                d.why_error.borrow_mut().take();
+                d.why_at.set(None);
+                d.why_pending.set(false);
             }
         });
     }
@@ -728,14 +709,46 @@ impl Board {
             Msg::EgressFailed(e) => {
                 self.egress_pending.set(false);
                 if self.drawer.is_open() {
+                    self.built.borrow_mut().clear();
+                    self.render();
                     self.flash(&e, true);
                 }
             }
+            Msg::WhyResult { seq, report } => {
+                if !self.drawer.is_open() || seq != self.why_seq.get() {
+                    return;
+                }
+                self.why_pending.set(false);
+                self.why_at.set(Some(tablet_core::now()));
+                *self.why_error.borrow_mut() = None;
+                *self.why_trace.borrow_mut() = Some(*report);
+                if let Some(b) = self.why_result_box.borrow().as_ref() {
+                    crate::views::populate_why_result(
+                        b,
+                        self.why_trace.borrow().as_ref(),
+                        self.why_at.get(),
+                        None,
+                        false,
+                    );
+                }
+            }
+            Msg::WhyFailed { seq, error } => {
+                if !self.drawer.is_open() || seq != self.why_seq.get() {
+                    return;
+                }
+                self.why_pending.set(false);
+                *self.why_error.borrow_mut() = Some(error);
+                if let Some(b) = self.why_result_box.borrow().as_ref() {
+                    crate::views::populate_why_result(
+                        b,
+                        self.why_trace.borrow().as_ref(),
+                        self.why_at.get(),
+                        self.why_error.borrow().as_deref(),
+                        false,
+                    );
+                }
+            }
         }
-    }
-
-    pub(crate) fn tx(&self) -> &async_channel::Sender<Msg> {
-        &self.tx
     }
 
     pub(crate) fn wifi_filter(&self) -> String {
@@ -755,8 +768,103 @@ impl Board {
         self.built_ask.borrow_mut().clear();
     }
 
+    pub(crate) fn is_online(&self) -> bool {
+        self.live.get().lost.is_none()
+    }
+
+    pub(crate) fn send_req(&self, req: Request) {
+        self.send(req);
+    }
+
+    pub(crate) fn register_drawn(&self, name: &str) {
+        self.drawn.borrow_mut().insert(name.to_string());
+        self.offer(name);
+    }
+
+    pub(crate) fn toggle_wifi_radio(self: &Rc<Self>, want: bool) -> bool {
+        if !self.is_online() || !self.settled("wifi:radio") {
+            return false;
+        }
+        if !want
+            && (self.just_pressed("wifi:power:off")
+                || !self.confirm_again("wifi:power:off", "Press again to disable Wi-Fi"))
+        {
+            return false;
+        }
+        self.send(Request::WifiPower { enabled: want });
+        true
+    }
+
+    pub(crate) fn save_and_clear_focus_in(&self, container: &gtk::Box) -> Option<String> {
+        let focus_w = gtk::prelude::GtkWindowExt::focus(self.drawer.window())?;
+        if !focus_w.is_ancestor(container) && &focus_w != container.upcast_ref::<gtk::Widget>() {
+            return None;
+        }
+        let name = Some(focus_w.widget_name().to_string()).filter(|n| n.contains(':'));
+        gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
+        if name.is_none() {
+            self.unfocused.set(true);
+        }
+        name
+    }
+
+    pub(crate) fn restore_focus_in(&self, container: &gtk::Box, prev: Option<String>) {
+        if let Some(name) = prev {
+            let same = named(container, &name);
+            if same.is_none_or(|w| !w.grab_focus()) {
+                gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
+                self.unfocused.set(true);
+            }
+        }
+    }
+
+    pub(crate) fn clear_wifi_state_quiet(&self) {
+        self.wifi_hidden_open.set(false);
+        self.wifi_selected.borrow_mut().take();
+        self.wifi_focus_form.set(false);
+        self.wifi_pw.borrow_mut().take();
+        self.wifi_pw_draft.borrow_mut().take();
+        self.wifi_auto.borrow_mut().take();
+        self.wifi_auto_draft.set(None);
+    }
+
+    pub(crate) fn stash_wifi_pw_draft(&self) {
+        if let Some(pw) = self.wifi_pw.borrow().as_ref() {
+            let txt = pw.text().to_string();
+            if !txt.is_empty() {
+                *self.wifi_pw_draft.borrow_mut() = Some(txt);
+            }
+        }
+        if let Some(chk) = self.wifi_auto.borrow().as_ref() {
+            self.wifi_auto_draft.set(Some(chk.is_active()));
+        }
+    }
+
+    pub(crate) fn take_wifi_pw_draft(&self) -> Option<String> {
+        self.wifi_pw_draft.borrow_mut().take()
+    }
+
+    pub(crate) fn set_wifi_auto(&self, chk: Option<gtk::CheckButton>) {
+        *self.wifi_auto.borrow_mut() = chk;
+    }
+
+    pub(crate) fn take_wifi_auto_draft(&self) -> Option<bool> {
+        self.wifi_auto_draft.replace(None)
+    }
+
+    fn clear_wifi_pw(&self) {
+        let pw = self.wifi_pw.borrow_mut().take();
+        if let Some(pw) = pw {
+            pw.set_text("");
+        }
+        self.wifi_pw_draft.borrow_mut().take();
+    }
+
     pub(crate) fn clear_wifi_selected_quiet(&self) {
         self.wifi_selected.borrow_mut().take();
+        self.clear_wifi_pw();
+        self.wifi_auto.borrow_mut().take();
+        self.wifi_auto_draft.set(None);
     }
 
     pub(crate) fn set_wifi_selected(self: &Rc<Self>, ssid: Option<String>) {
@@ -764,6 +872,9 @@ impl Board {
             self.wifi_hidden_open.set(false);
         }
         self.wifi_focus_form.set(ssid.is_some());
+        self.clear_wifi_pw();
+        self.wifi_auto.borrow_mut().take();
+        self.wifi_auto_draft.set(None);
         *self.wifi_selected.borrow_mut() = ssid;
         self.built.borrow_mut().clear();
         self.render();
@@ -777,6 +888,9 @@ impl Board {
         let open = !self.wifi_hidden_open.get();
         if open {
             self.wifi_selected.borrow_mut().take();
+            self.clear_wifi_pw();
+            self.wifi_auto.borrow_mut().take();
+            self.wifi_auto_draft.set(None);
         }
         self.wifi_hidden_open.set(open);
         self.wifi_focus_form.set(open);
@@ -800,6 +914,72 @@ impl Board {
         self.egress_ip.borrow().clone()
     }
 
+    pub(crate) fn egress_pending(&self) -> bool {
+        self.egress_pending.get()
+    }
+
+    pub(crate) fn why_host(&self) -> String {
+        self.why_host.borrow().clone()
+    }
+
+    pub(crate) fn why_trace(&self) -> Option<TraceReport> {
+        self.why_trace.borrow().clone()
+    }
+
+    pub(crate) fn why_at(&self) -> Option<f64> {
+        self.why_at.get()
+    }
+
+    pub(crate) fn why_error(&self) -> Option<String> {
+        self.why_error.borrow().clone()
+    }
+
+    pub(crate) fn why_pending(&self) -> bool {
+        self.why_pending.get()
+    }
+
+    pub(crate) fn set_why_widgets(&self, entry: gtk::Entry, result_box: gtk::Box) {
+        *self.why_entry.borrow_mut() = Some(entry);
+        *self.why_result_box.borrow_mut() = Some(result_box);
+    }
+
+    pub(crate) fn run_why(self: &Rc<Self>, target: String) {
+        let seq = self.why_seq.get().wrapping_add(1);
+        self.why_seq.set(seq);
+        *self.why_host.borrow_mut() = target.clone();
+        *self.why_error.borrow_mut() = None;
+        self.why_at.set(None);
+        self.why_pending.set(true);
+        if let Some(b) = self.why_result_box.borrow().as_ref() {
+            crate::views::populate_why_result(b, None, None, None, true);
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let msg = match tablet_core::protocol::request(&Request::Why { target }) {
+                Ok(r) => match (r.trace, r.error) {
+                    (Some(t), _) => Msg::WhyResult { seq, report: t },
+                    (None, Some(e)) => Msg::WhyFailed { seq, error: e },
+                    _ => Msg::WhyFailed {
+                        seq,
+                        error: "no trace returned".into(),
+                    },
+                },
+                Err(e) => Msg::WhyFailed {
+                    seq,
+                    error: format!("{e:#}"),
+                },
+            };
+            let _ = tx.send_blocking(msg);
+        });
+    }
+
+    fn focus_in_why(&self) -> bool {
+        self.why_entry.borrow().as_ref().is_some_and(|e| {
+            gtk::prelude::GtkWindowExt::focus(self.drawer.window())
+                .is_some_and(|w| w.is_ancestor(e) || &w == e.upcast_ref::<gtk::Widget>())
+        })
+    }
+
     pub(crate) fn current_snap(&self) -> Option<Snapshot> {
         self.snap.borrow().clone()
     }
@@ -807,12 +987,29 @@ impl Board {
     pub(crate) fn set_wifi_widgets(
         &self,
         list: gtk::Box,
-        radio: gtk::Button,
+        radio: gtk::Switch,
+        radio_guard: Rc<Cell<bool>>,
+        count: gtk::Label,
         filter: gtk::SearchEntry,
     ) {
         *self.wifi_list.borrow_mut() = Some(list);
-        *self.wifi_radio.borrow_mut() = Some(radio);
+        *self.wifi_radio.borrow_mut() = Some((radio, radio_guard));
+        *self.wifi_count.borrow_mut() = Some(count);
         *self.wifi_filter_entry.borrow_mut() = Some(filter);
+    }
+
+    pub(crate) fn sync_wifi_radio(&self, powered: bool, online: bool) {
+        if let Some((sw, guard)) = self.wifi_radio.borrow().as_ref() {
+            guard.set(true);
+            sw.set_active(powered);
+            sw.set_state(powered);
+            sw.set_sensitive(online);
+            guard.set(false);
+        }
+    }
+
+    pub(crate) fn wifi_count_widget(&self) -> Option<gtk::Label> {
+        self.wifi_count.borrow().clone()
     }
 
     fn wifi_form_active_in_ui(&self) -> bool {
@@ -839,10 +1036,6 @@ impl Board {
         self.wifi_list.borrow().clone()
     }
 
-    pub(crate) fn wifi_radio_widget(&self) -> Option<gtk::Button> {
-        self.wifi_radio.borrow().clone()
-    }
-
     pub(crate) fn toggle_egress_reveal(self: &Rc<Self>) {
         if self.egress_ip.borrow().is_some() || self.egress_pending.get() {
             self.egress_ip.borrow_mut().take();
@@ -852,6 +1045,8 @@ impl Board {
             return;
         }
         self.egress_pending.set(true);
+        self.built.borrow_mut().clear();
+        self.render();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let msg = match tablet_core::protocol::request(&Request::RevealEgress) {
@@ -871,6 +1066,8 @@ impl Board {
     }
 
     /// Draws the panel for `snap` on `tab` into a PNG, then quits.
+    /// Supports screenshot-only suffixes: `wifi:select=<ssid>`, `wifi:hidden`,
+    /// and `checks:why`. Also seeds realistic traffic samples on held tunnels.
     pub fn shoot(
         self: &Rc<Self>,
         out: String,
@@ -878,8 +1075,101 @@ impl Board {
         tab: Option<String>,
         app: gtk::Application,
     ) {
+        let raw_tab = tab.unwrap_or_else(|| "now".into());
+        let (base_tab, suffix) = match raw_tab.split_once(':') {
+            Some((b, s)) => (b.to_string(), Some(s.to_string())),
+            None => (raw_tab, None),
+        };
+        if let Some(s) = &snap {
+            let mut g = self.graphs.borrow_mut();
+            for p in s.profiles.iter().filter(|p| p.phase.up()) {
+                if let Some(dev) = p
+                    .session
+                    .as_ref()
+                    .map(|x| x.device.as_str())
+                    .filter(|d| !d.is_empty())
+                {
+                    let mut t = Traffic::default();
+                    let mut rx_acc: u64 = 0;
+                    let mut tx_acc: u64 = 0;
+                    t.sample((rx_acc, tx_acc));
+                    for i in 1..=36u64 {
+                        let wave = ((i as f64 * 0.42).sin() * 0.5 + 0.5) * 4_200_000.0;
+                        let burst = if i % 9 == 0 { 2_400_000.0 } else { 400_000.0 };
+                        let rx = (wave + burst) as u64;
+                        let tx = (rx / 4).saturating_add(180_000);
+                        rx_acc += rx;
+                        tx_acc += tx;
+                        t.sample((rx_acc, tx_acc));
+                    }
+                    g.insert(dev.to_string(), t);
+                }
+            }
+        }
+        let mut scroll_bottom = false;
+        if let Some(suf) = &suffix {
+            if let Some(ssid) = suf.strip_prefix("select=") {
+                *self.wifi_selected.borrow_mut() = Some(ssid.to_string());
+                self.wifi_focus_form.set(false);
+            } else if suf == "hidden" {
+                self.wifi_hidden_open.set(true);
+                self.wifi_focus_form.set(false);
+            } else if suf == "bottom" {
+                scroll_bottom = true;
+            } else if suf == "why" {
+                scroll_bottom = true;
+                *self.why_host.borrow_mut() = "api.corp.example.com".into();
+                self.why_at.set(snap.as_ref().map(|s| s.now - 12.0));
+                *self.why_trace.borrow_mut() = Some(TraceReport {
+                    target: "api.corp.example.com".into(),
+                    host: "api.corp.example.com".into(),
+                    exit_code: 0,
+                    summary: "Reachable through work (tun0); if failing, it is the service.".into(),
+                    stages: vec![
+                        TraceStage {
+                            stage: "match".into(),
+                            ok: Some(true),
+                            detail: "zone ~corp.example.com -> profile work".into(),
+                        },
+                        TraceStage {
+                            stage: "dns".into(),
+                            ok: Some(true),
+                            detail: "10.8.0.10 on tun0".into(),
+                        },
+                        TraceStage {
+                            stage: "addr".into(),
+                            ok: Some(true),
+                            detail: "10.8.2.40".into(),
+                        },
+                        TraceStage {
+                            stage: "route".into(),
+                            ok: Some(true),
+                            detail: "tun0 via 10.8.0.1 (held)".into(),
+                        },
+                        TraceStage {
+                            stage: "probe".into(),
+                            ok: Some(true),
+                            detail: "24 ms TCP ok via tun0".into(),
+                        },
+                        TraceStage {
+                            stage: "verdict".into(),
+                            ok: Some(true),
+                            detail: "network healthy".into(),
+                        },
+                    ],
+                    ..Default::default()
+                });
+            }
+        }
         *self.snap.borrow_mut() = snap;
-        self.show(None, Some(tab.unwrap_or_else(|| "now".into())));
+        self.show(None, Some(base_tab));
+        if scroll_bottom {
+            let sw = self.scroll.clone();
+            glib::timeout_add_local_once(Duration::from_millis(450), move || {
+                let adj = sw.vadjustment();
+                adj.set_value((adj.upper() - adj.page_size()).max(0.0));
+            });
+        }
         self.drawer
             .shoot(out.into(), Duration::from_millis(1200), app);
     }
@@ -978,7 +1268,6 @@ impl Board {
             p.key,
             gdk::Key::Up | gdk::Key::Down | gdk::Key::Left | gdk::Key::Right
         ) {
-            self.tabbing.set(true);
             self.unfocused.set(false);
             return glib::Propagation::Proceed;
         }
@@ -992,10 +1281,8 @@ impl Board {
         let live = self.live.get().lost.is_none();
         match p.key {
             gdk::Key::Return | gdk::Key::KP_Enter => {
-                let on_button = self.tabbing.get()
-                    && gtk::prelude::GtkWindowExt::focus(self.drawer.window())
-                        .is_some_and(|w| w.is::<gtk::Button>());
-                if on_button {
+                // Any focused activatable widget keeps Enter regardless of arrow navigation.
+                if self.activatable_focused() {
                     return glib::Propagation::Proceed;
                 }
                 let wifi_form = self.tab.get() == Tab::Wifi
@@ -1041,24 +1328,41 @@ impl Board {
         });
     }
 
-    /// Whether reconnecting a tunnel that works was asked for twice. Asks for
-    /// the second time when not.
-    fn pressed_again(self: &Rc<Self>, name: &str, how: &str) -> bool {
+    /// Press-again confirmation helper for any keyed action (reconnect, forget, disable Wi-Fi).
+    pub(crate) fn confirm_again(&self, key: &str, prompt: &str) -> bool {
         let now = Instant::now();
-        if self.again.borrow_mut().press(name, now) {
+        if self.again.borrow_mut().press(key, now) {
             return true;
         }
         self.first_press.set(Some(now));
-        self.notice.flash(
-            &format!("{how} to reconnect {name}"),
-            Tone::Info,
-            NOTICE_FOR,
-        );
+        self.notice.flash(prompt, Tone::Info, NOTICE_FOR);
         false
     }
 
+    /// Whether reconnecting a tunnel that works was asked for twice. Asks for
+    /// the second time when not.
+    fn pressed_again(self: &Rc<Self>, name: &str, how: &str) -> bool {
+        self.confirm_again(name, &format!("{how} to reconnect {name}"))
+    }
+
+    /// Whether focus is currently on any widget (or its child) that handles Enter itself.
+    fn activatable_focused(&self) -> bool {
+        gtk::prelude::GtkWindowExt::focus(self.drawer.window()).is_some_and(|w| {
+            w.is::<gtk::Button>()
+                || w.is::<gtk::Switch>()
+                || w.is::<gtk::CheckButton>()
+                || w.is::<gtk::ToggleButton>()
+                || w.is::<gtk::DropDown>()
+                || w.ancestor(gtk::Button::static_type()).is_some()
+                || w.ancestor(gtk::Switch::static_type()).is_some()
+                || w.ancestor(gtk::CheckButton::static_type()).is_some()
+                || w.ancestor(gtk::ToggleButton::static_type()).is_some()
+                || w.ancestor(gtk::DropDown::static_type()).is_some()
+        })
+    }
+
     /// The press before this one was so short ago that they are one.
-    fn just_pressed(&self, name: &str) -> bool {
+    pub(crate) fn just_pressed(&self, name: &str) -> bool {
         let now = Instant::now();
         self.again.borrow().armed(now) == Some(name)
             && self
@@ -1077,7 +1381,7 @@ impl Board {
     }
 
     /// `name` has been on offer long enough to be what a press was for.
-    fn settled(&self, name: &str) -> bool {
+    pub(crate) fn settled(&self, name: &str) -> bool {
         self.since
             .borrow()
             .get(name)
@@ -1209,6 +1513,12 @@ impl Board {
         }
         self.tabs.select(self.tab.get());
         self.tabs.set_badge(Tab::Doctor, None, s.doctor.broken());
+        let checks_failed = view::checks_failed_count(&s);
+        self.tabs.set_badge(
+            Tab::Checks,
+            (checks_failed > 0).then_some(checks_failed),
+            checks_failed > 0,
+        );
         // Always keep agent requests up to date even while a Wi-Fi form or
         // filter entry is active so requests are never hidden behind a form.
         let ask_sig = serde_json::to_string(&s.asks).unwrap_or_default();
@@ -1268,7 +1578,26 @@ impl Board {
                     self.built.borrow_mut().clear();
                 }
             }
-            if self.wifi_hidden_open.get() || self.wifi_selected.borrow().is_some() {
+            if self.wifi_hidden_open.get() && self.wifi_selected.borrow().is_none() {
+                // The hidden form sits outside wifi_list, so scan results and
+                // the radio switch can still update in place safely.
+                if *self.built.borrow() != sig
+                    && s.network.wifi.backend != "none"
+                    && self.wifi_list.borrow().is_some()
+                {
+                    *self.built.borrow_mut() = sig;
+                    crate::views::refresh_wifi_in_place(self, &s);
+                    self.tick();
+                    return;
+                }
+                self.sync_wifi_radio(s.network.wifi.powered, self.is_online());
+                if ask_changed {
+                    self.tick();
+                }
+                return;
+            }
+            if self.wifi_selected.borrow().is_some() {
+                self.sync_wifi_radio(s.network.wifi.powered, self.is_online());
                 if ask_changed {
                     self.tick();
                 }
@@ -1284,12 +1613,37 @@ impl Board {
                     self.tick();
                     return;
                 } else if *self.built.borrow() == sig {
+                    self.sync_wifi_radio(s.network.wifi.powered, self.is_online());
                     if ask_changed {
                         self.tick();
                     }
                     return;
                 }
             }
+        }
+        // Keep `tablet why` input intact while refreshing the cards above it live.
+        if self.tab.get() == Tab::Checks && !self.built.borrow().is_empty() && self.focus_in_why() {
+            if *self.built.borrow() != sig
+                && let Some(cards_box) = self.checks_cards_box.borrow().clone()
+            {
+                *self.built.borrow_mut() = sig;
+                self.tickers.borrow_mut().clear();
+                self.drawn
+                    .borrow_mut()
+                    .retain(|n| n.starts_with("ask:") || n.starts_with("checks:why:"));
+                clear(&cards_box);
+                self.populate_checks_cards(&cards_box, &s);
+                let drawn = self.drawn.borrow();
+                self.since
+                    .borrow_mut()
+                    .retain(|n, _| n.starts_with(PRIMARY) || drawn.contains(n));
+                self.tick();
+                return;
+            }
+            if ask_changed {
+                self.tick();
+            }
+            return;
         }
         if *self.built.borrow() == sig {
             if ask_changed {
@@ -1298,6 +1652,9 @@ impl Board {
             return;
         }
         *self.built.borrow_mut() = sig;
+        if self.tab.get() == Tab::Wifi {
+            self.stash_wifi_pw_draft();
+        }
         let focus_w = gtk::prelude::GtkWindowExt::focus(self.drawer.window());
         let had_content_focus = focus_w
             .as_ref()
@@ -1309,8 +1666,13 @@ impl Board {
         self.areas.borrow_mut().clear();
         self.wifi_list.borrow_mut().take();
         self.wifi_radio.borrow_mut().take();
+        self.wifi_count.borrow_mut().take();
         self.wifi_filter_entry.borrow_mut().take();
         self.wifi_pw.borrow_mut().take();
+        self.wifi_auto.borrow_mut().take();
+        self.why_entry.borrow_mut().take();
+        self.why_result_box.borrow_mut().take();
+        self.checks_cards_box.borrow_mut().take();
         self.drawn.borrow_mut().retain(|n| n.starts_with("ask:"));
         if had_content_focus {
             // Clear focus before clearing children so GTK4 cannot keep a removed GtkText
@@ -1383,13 +1745,21 @@ impl Board {
             sub.push_str(&format!(" \u{b7} {server}"));
         }
         self.header.set_sub(&sub);
-        // As a sentence that wraps: with a request waiting, the keys are
-        // more than one line of the panel, and hints would cut each one.
-        let hints = match self.live.get().lost {
+        // Wrapping key-cap pairs tailored to the active tab and form state.
+        let wifi_form = self.tab.get() == Tab::Wifi
+            && (self.wifi_hidden_open.get() || self.wifi_selected.borrow().is_some());
+        let mut hints = match self.live.get().lost {
             Some(_) => vec![("1-6", "tabs"), ("Esc", "close")],
-            None => view::hints(s),
+            None => view::hints_for_tab(s, self.tab.get().slug()),
         };
-        self.footer.set_text(&keys::hints(&hints));
+        if wifi_form {
+            hints.retain(|(k, _)| *k != "Enter");
+        }
+        if *self.last_hints.borrow() != hints {
+            clear(&self.footer_box);
+            self.footer_box.append(&kit::footer_hints(&hints));
+            *self.last_hints.borrow_mut() = hints;
+        }
     }
 
     fn render_ask(self: &Rc<Self>, s: &Snapshot) {
@@ -1410,27 +1780,40 @@ impl Board {
         let Some(a) = waiting.first() else {
             return;
         };
-        let c = card(&["ask"]);
-        let row = heading("AGENT ASKING", "");
-        let elapsed = label("", &["t-label"]);
+        let c = kit::card(Some(KTone::Caution), Emphasis::Tint);
+        let elapsed = widgets::label("", &["k-label", "k-caution", "num"]);
         let at = a.at;
-        row.append(&elapsed);
         self.ask_tickers.borrow_mut().push(Ticker {
-            label: elapsed,
+            label: elapsed.clone(),
             text: Box::new(move |now| span(now - at)),
         });
-        c.append(&row);
+        c.append(&kit::heading(
+            "AGENT ASKING",
+            Some(elapsed.upcast_ref()),
+            Some(KTone::Caution),
+        ));
         let who = if a.requester.is_empty() {
             "An agent"
         } else {
             &a.requester
         };
         c.append(&wrapped(&format!("{who} wants {}", a.profile), &["title"]));
+        if s.network.is_captive() {
+            c.append(&kit::mark_row(
+                Mark::Warn,
+                "Sign in to the network portal first",
+                "portal",
+                Some(KTone::Burn),
+            ));
+        }
         if !a.command.is_empty() {
-            c.append(&bounded(&format!("$ {}", a.command), &["mono"]));
+            let well = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            well.add_css_class("k-cmd-well");
+            well.append(&bounded(&format!("$ {}", a.command), &["mono"]));
+            c.append(&well);
         }
         if !a.cwd.is_empty() {
-            let cwd = label(&format!("in {}", tilde(&a.cwd)), &["dim"]);
+            let cwd = label(&format!("in {}", tilde(&a.cwd)), &["dim", "k-sub"]);
             cwd.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             cwd.set_tooltip_text(Some(&a.cwd));
             c.append(&cwd);
@@ -1441,7 +1824,7 @@ impl Board {
                     "\u{201c}{}\u{201d} (the agent's reason, unverified)",
                     a.reason
                 ),
-                &["dim"],
+                &["dim", "reason"],
             ));
         }
         let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -1522,6 +1905,43 @@ impl Board {
         w
     }
 
+    /// Safety-guarded network action button sharing settle timing, offline
+    /// disablement, and optional press-again confirmation with `button()`.
+    pub(crate) fn net_button(
+        self: &Rc<Self>,
+        name: &str,
+        text: &str,
+        req: Request,
+        primary: bool,
+        confirm: Option<(&str, &str)>,
+    ) -> gtk::Button {
+        let w = gtk::Button::with_label(text);
+        w.set_widget_name(name);
+        w.set_focus_on_click(false);
+        w.set_sensitive(self.live.get().lost.is_none());
+        if primary {
+            w.add_css_class("primary");
+        }
+        self.drawn.borrow_mut().insert(name.to_string());
+        self.offer(name);
+        let me = Rc::downgrade(self);
+        let name = name.to_string();
+        let confirm = confirm.map(|(k, p)| (k.to_string(), p.to_string()));
+        w.connect_clicked(move |_| {
+            let Some(d) = me.upgrade() else { return };
+            if !d.settled(&name) {
+                return;
+            }
+            if let Some((ck, cp)) = &confirm
+                && (d.just_pressed(ck) || !d.confirm_again(ck, cp))
+            {
+                return;
+            }
+            d.send(req.clone());
+        });
+        w
+    }
+
     fn plain_button(self: &Rc<Self>, name: &str, text: &str, req: Request) -> gtk::Button {
         self.button(
             name,
@@ -1564,14 +1984,14 @@ impl Board {
             self.content.append(&pc);
         }
         if s.profiles.is_empty() && s.config_error.is_some() {
-            let c = card(&[]);
+            let c = kit::card(None, Emphasis::Quiet);
             c.append(&wrapped(
                 "The config cannot be used, so there are no profiles. Fix what it says above; it is read again when you save it.",
                 &[],
             ));
             self.content.append(&c);
         } else if s.profiles.is_empty() {
-            let c = card(&[]);
+            let c = kit::card(None, Emphasis::Quiet);
             c.append(&wrapped(
                 "No profiles yet. Add a [[profile]] with a name and its .ovpn file to ~/.config/tablet/config.toml, and this is where you connect it.",
                 &[],
@@ -1585,8 +2005,8 @@ impl Board {
             self.content.append(&self.profile_card(s, p));
         }
         for o in &s.others {
-            let c = card(&[]);
-            c.append(&heading("SESSION WITHOUT A PROFILE", ""));
+            let c = kit::card(None, Emphasis::Quiet);
+            c.append(&kit::heading("SESSION WITHOUT A PROFILE", None, None));
             c.append(&wrapped(&o.config_name, &["mono"]));
             c.append(&wrapped(&o.status.describe(), &["dim"]));
             let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -1604,8 +2024,8 @@ impl Board {
         }
         let off: Vec<&ProfileView> = s.profiles.iter().filter(|p| quiet(p)).collect();
         if !off.is_empty() {
-            let c = card(&[]);
-            c.append(&heading("OFF", ""));
+            let c = kit::card(None, Emphasis::Quiet);
+            c.append(&kit::heading("OFF", None, None));
             for p in off {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                 let l = label(&p.name, &[]);
@@ -1626,20 +2046,39 @@ impl Board {
     }
 
     fn profile_card(self: &Rc<Self>, s: &Snapshot, p: &ProfileView) -> gtk::Box {
-        let c = card(&[phase_class(p.phase)]);
+        let degraded = p.phase == Phase::Held && p.health.degraded();
+        let ptone = if degraded {
+            KTone::Caution
+        } else {
+            phase_tone(p.phase)
+        };
+        let emphasis = if p.phase.trouble() || degraded {
+            Emphasis::Tint
+        } else if p.phase.up() || p.phase == Phase::SignIn {
+            Emphasis::Outline
+        } else {
+            Emphasis::Quiet
+        };
+        let c = kit::card(Some(ptone), emphasis);
         let name = if p.default {
             format!("{} \u{b7} DEFAULT", p.name.to_uppercase())
         } else {
             p.name.to_uppercase()
         };
-        let head = heading(&name, "");
-        if p.phase == Phase::Off {
-            head.append(&label(p.phase.label(), &["t-label", "phase", "idle"]));
-        }
-        c.append(&head);
+        let phase_txt = if degraded {
+            "DEGRADED".to_string()
+        } else {
+            p.phase.label().to_uppercase()
+        };
+        let phase_pill = kit::badge(&phase_txt, ptone);
+        c.append(&kit::heading(
+            &name,
+            Some(phase_pill.upcast_ref()),
+            Some(ptone),
+        ));
 
         if let Some(text) = view::headline(p, tablet_core::now()) {
-            let big = label(&text, &["big", phase_class(p.phase)]);
+            let big = kit::label(&text, &["big", ptone.class()]);
             let view = p.clone();
             self.tickers.borrow_mut().push(Ticker {
                 label: big.clone(),
@@ -1671,18 +2110,51 @@ impl Board {
                 _ => {}
             }
             if !bits.is_empty() {
-                c.append(&label(&bits.join(" \u{b7} "), &["dim"]));
+                c.append(&kit::label(
+                    &bits.join(" \u{b7} "),
+                    &["dim", "mono", "k-sub"],
+                ));
             }
         } else if p.phase == Phase::Off {
-            let file = label(&p.ovpn, &["dim", "mono"]);
+            let file = label(&p.ovpn, &["dim", "mono", "k-sub"]);
             file.set_ellipsize(gtk::pango::EllipsizeMode::Start);
             file.set_tooltip_text(Some(&p.ovpn));
             c.append(&file);
         }
+
+        // Semantic zone + apply_dns badges when configured/active.
+        if let Some(pcfg) = self.cfg.borrow().profile(&p.name) {
+            let mut chips: Vec<gtk::Widget> = vec![];
+            for z in &pcfg.zones {
+                let txt = if z.starts_with('~') {
+                    z.clone()
+                } else {
+                    format!("~{z}")
+                };
+                chips.push(
+                    kit::badge(
+                        &txt,
+                        if p.phase.up() {
+                            KTone::Frost
+                        } else {
+                            KTone::Idle
+                        },
+                    )
+                    .upcast(),
+                );
+            }
+            if p.checks.as_ref().is_some_and(|ch| ch.dns_applied) {
+                chips.push(kit::badge("apply_dns \u{2713}", KTone::Go).upcast());
+            }
+            if !chips.is_empty() {
+                c.append(&kit::badge_row(chips));
+            }
+        }
+
         if let Some(r) = &p.reason
             && p.phase != Phase::Held
         {
-            c.append(&wrapped(r, &["reason", phase_class(p.phase)]));
+            c.append(&wrapped(r, &["reason", ptone.class()]));
         }
         if p.phase == Phase::SignIn && !p.signin_page {
             c.append(&wrapped(
@@ -1696,7 +2168,7 @@ impl Board {
         if p.phase == Phase::Held {
             let found = p.checks.as_ref().and_then(|ch| p.health.describe(ch));
             let text = match (found, &p.checks, p.health) {
-                (Some(f), _, _) => Some((f, "caution")),
+                (Some(f), _, _) => Some((f, "k-caution")),
                 (None, None, _) => Some(("not checked yet".into(), "dim")),
                 (None, Some(_), tablet_core::checks::Health::Unchecked) => {
                     Some(("no probes, so nothing proves that it works".into(), "dim"))
@@ -1708,7 +2180,7 @@ impl Board {
             }
         }
 
-        // Traffic, while there is a device to read.
+        // Framed traffic well + proof line while there is a device to read.
         if let Some(dev) = p
             .session
             .as_ref()
@@ -1716,58 +2188,102 @@ impl Board {
             .filter(|d| !d.is_empty())
             && p.phase.up()
         {
-            c.append(&self.graph(&dev));
-            let stats = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            let down = label("", &["num"]);
-            let up = label("", &["num", "dim"]);
-            let heard = label("", &["num", "dim"]);
-            heard.set_hexpand(true);
-            heard.set_xalign(1.0);
-            stats.append(&down);
-            stats.append(&up);
-            stats.append(&heard);
-            let g = self.graphs.clone();
-            let dev2 = dev.clone();
+            let gwell = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            gwell.add_css_class("k-graph-well");
+            let gtop = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let rx_l = kit::label("", &["num", "mono", "k-frost", "k-sub"]);
+            let tx_l = kit::label("", &["num", "mono", "k-go", "k-sub"]);
+            let peak_l = kit::label("", &["num", "mono", "dim", "peak"]);
+            peak_l.set_hexpand(true);
+            peak_l.set_xalign(1.0);
+            gtop.append(&rx_l);
+            gtop.append(&tx_l);
+            gtop.append(&peak_l);
+            gwell.append(&gtop);
+            gwell.append(&self.graph(&dev, p.phase.trouble()));
+            c.append(&gwell);
+
+            let (g1, d1) = (self.graphs.clone(), dev.clone());
             self.tickers.borrow_mut().push(Ticker {
-                label: down,
+                label: rx_l,
                 text: Box::new(move |_| {
-                    let (i, _) = g
-                        .borrow()
-                        .get(&dev2)
-                        .map(|t| t.latest())
-                        .unwrap_or_default();
+                    let (i, _) = g1.borrow().get(&d1).map(|t| t.latest()).unwrap_or_default();
                     format!("\u{2193} {}", rate(i))
                 }),
             });
-            let g = self.graphs.clone();
-            let dev3 = dev.clone();
+            let (g2, d2) = (self.graphs.clone(), dev.clone());
             self.tickers.borrow_mut().push(Ticker {
-                label: up,
+                label: tx_l,
                 text: Box::new(move |_| {
-                    let (_, o) = g
-                        .borrow()
-                        .get(&dev3)
-                        .map(|t| t.latest())
-                        .unwrap_or_default();
+                    let (_, o) = g2.borrow().get(&d2).map(|t| t.latest()).unwrap_or_default();
                     format!("\u{2191} {}", rate(o))
                 }),
             });
-            let quiet = p.silent_for;
-            let checked = p
-                .checks
-                .as_ref()
-                .map(|ch| (ch.at, ch.probes.len(), ch.failed()));
+            let (g3, d3) = (self.graphs.clone(), dev.clone());
             self.tickers.borrow_mut().push(Ticker {
-                label: heard,
-                text: Box::new(move |now| match (quiet, checked) {
-                    (Some(q), _) => format!("server silent {}", span(q)),
-                    (None, Some((at, n, f))) if n > 0 => {
-                        format!("{}/{n} probes ok {}", n - f, ago(now - at))
-                    }
-                    _ => String::new(),
+                label: peak_l,
+                text: Box::new(move |_| {
+                    g3.borrow()
+                        .get(&d3)
+                        .map(|t| t.peak())
+                        .filter(|pk| *pk > 0.0)
+                        .map(|pk| format!("peak {} \u{b7} 60s", rate(pk)))
+                        .unwrap_or_else(|| "60s".into())
                 }),
             });
-            c.append(&stats);
+
+            // Proof mark row directly below graph.
+            let quiet = p.silent_for;
+            let checked = p.checks.as_ref().map(|ch| {
+                (
+                    ch.at,
+                    ch.probes.len(),
+                    ch.failed(),
+                    ch.dns_missing.is_empty() && ch.dns_error.is_none(),
+                )
+            });
+            let (pmark, ptxt, pright, pr_tone) = match (quiet, checked) {
+                (Some(q), _) => (
+                    Mark::Warn,
+                    format!("server silent {}", span(q)),
+                    "stale".to_string(),
+                    Some(KTone::Caution),
+                ),
+                (None, Some((_, n, f, dns_ok))) if n > 0 && f == 0 => (
+                    Mark::Ok,
+                    format!("{n}/{n} probes ok"),
+                    if dns_ok {
+                        "DNS ok".into()
+                    } else {
+                        "DNS issue".into()
+                    },
+                    Some(if dns_ok { KTone::Go } else { KTone::Caution }),
+                ),
+                (None, Some((_, n, f, _))) if n > 0 => (
+                    Mark::Fail,
+                    format!("{}/{n} probes ok ({f} failed)", n - f),
+                    "degraded".into(),
+                    Some(KTone::Stop),
+                ),
+                _ => (Mark::Note, "not checked yet".into(), String::new(), None),
+            };
+            let prow = kit::mark_row(pmark, &ptxt, &pright, pr_tone);
+            if let (None, Some((at, n, f, _))) = (quiet, checked)
+                && n > 0
+                && f == 0
+                && let Some(mid) = prow
+                    .first_child()
+                    .and_then(|w| w.next_sibling())
+                    .and_then(|w| w.downcast::<gtk::Label>().ok())
+            {
+                self.tickers.borrow_mut().push(Ticker {
+                    label: mid,
+                    text: Box::new(move |now| {
+                        format!("{n}/{n} probes ok \u{b7} {}", ago(now - at))
+                    }),
+                });
+            }
+            c.append(&prow);
         }
 
         if let Some(b) = self.profile_buttons(s, p) {
@@ -1776,44 +2292,35 @@ impl Board {
         c
     }
 
-    /// The last minute of a device's traffic: in as a filled area in the
-    /// accent, out as a line.
-    fn graph(&self, dev: &str) -> gtk::Overlay {
+    /// Dual-series traffic sparkline inside a bordered well: horizontal gridlines,
+    /// RX filled/stroked in `ink.frost` (or `ink.stop` when trouble), TX stroked
+    /// in `ink.go` at 0.92 alpha (>= 3:1 across all 8 palettes).
+    fn graph(&self, dev: &str, trouble: bool) -> gtk::DrawingArea {
         let area = gtk::DrawingArea::new();
-        area.add_css_class("graph");
-        area.set_content_height(38);
+        area.set_content_height(46);
         area.set_hexpand(true);
         let g = self.graphs.clone();
         let dev = dev.to_string();
-        let over = gtk::Overlay::new();
-        over.set_child(Some(&area));
-        let peak = label("", &["dim", "peak", "num"]);
-        peak.set_halign(gtk::Align::Start);
-        peak.set_valign(gtk::Align::Start);
-        over.add_overlay(&peak);
-        {
-            let (g, dev) = (self.graphs.clone(), dev.clone());
-            self.tickers.borrow_mut().push(Ticker {
-                label: peak,
-                text: Box::new(move |_| {
-                    g.borrow()
-                        .get(&dev)
-                        .map(|t| t.peak())
-                        .filter(|p| *p > 0.0)
-                        .map(|p| format!("last minute, peak {}", rate(p)))
-                        .unwrap_or_else(|| "last minute".into())
-                }),
-            });
-        }
         area.set_draw_func(move |area, cr, w, h| {
             let (w, h) = (w as f64, h as f64);
-            let fg = area.color();
-            // The floor, so an empty graph is one that is quiet.
+            let ink = Ink::of(area);
+            let rx_col = if trouble { ink.stop } else { ink.frost };
+            let tx_col = ink.go;
+
+            // Subtle horizontal gridlines + baseline.
             cr.set_line_width(1.0);
-            cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.25);
+            cr.set_source_rgba(ink.border.0, ink.border.1, ink.border.2, 0.30);
+            for frac in [0.25, 0.5, 0.75] {
+                let gy = (h * frac).round() + 0.5;
+                cr.move_to(0.0, gy);
+                cr.line_to(w, gy);
+                let _ = cr.stroke();
+            }
+            cr.set_source_rgba(ink.border.0, ink.border.1, ink.border.2, 0.55);
             cr.move_to(0.0, h - 0.5);
             cr.line_to(w, h - 0.5);
             let _ = cr.stroke();
+
             let graphs = g.borrow();
             let Some(t) = graphs.get(&dev) else { return };
             let pts: Vec<(f64, f64)> = t.rates.iter().copied().collect();
@@ -1825,21 +2332,24 @@ impl Board {
                 .map(|(i, o)| i.max(*o))
                 .fold(1024.0_f64, f64::max)
                 * 1.15;
-            let step = w / (GRAPH_SECS - 1) as f64;
-            let x0 = w - step * (pts.len() - 1) as f64;
-            let y = |v: f64| h - 1.0 - (v / top) * (h - 3.0);
-            cr.move_to(x0, h);
+            let step = w / (pts.len() - 1).max(1) as f64;
+            let y = |v: f64| h - 1.5 - (v / top) * (h - 4.0);
+
+            // RX area fill.
+            cr.move_to(0.0, h - 1.0);
             for (i, (rx, _)) in pts.iter().enumerate() {
-                cr.line_to(x0 + step * i as f64, y(*rx));
+                cr.line_to(step * i as f64, y(*rx));
             }
-            cr.line_to(w, h);
+            cr.line_to(w, h - 1.0);
             cr.close_path();
-            cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.22);
+            cr.set_source_rgba(rx_col.0, rx_col.1, rx_col.2, 0.20);
             let _ = cr.fill();
-            cr.set_line_width(1.5);
-            cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.95);
+
+            // RX stroke.
+            cr.set_line_width(1.65);
+            cr.set_source_rgba(rx_col.0, rx_col.1, rx_col.2, 0.96);
             for (i, (rx, _)) in pts.iter().enumerate() {
-                let x = x0 + step * i as f64;
+                let x = step * i as f64;
                 if i == 0 {
                     cr.move_to(x, y(*rx));
                 } else {
@@ -1847,10 +2357,12 @@ impl Board {
                 }
             }
             let _ = cr.stroke();
-            cr.set_line_width(1.0);
-            cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.45);
+
+            // TX stroke (second distinct color, high contrast on light & dark).
+            cr.set_line_width(1.4);
+            cr.set_source_rgba(tx_col.0, tx_col.1, tx_col.2, 0.92);
             for (i, (_, tx)) in pts.iter().enumerate() {
-                let x = x0 + step * i as f64;
+                let x = step * i as f64;
                 if i == 0 {
                     cr.move_to(x, y(*tx));
                 } else {
@@ -1859,55 +2371,48 @@ impl Board {
             }
             let _ = cr.stroke();
         });
-        self.areas.borrow_mut().push(area);
-        over
+        self.areas.borrow_mut().push(area.clone());
+        area
     }
 
     fn render_checks(self: &Rc<Self>, s: &Snapshot) {
-        for nc in crate::views::checks_network_cards(s) {
-            self.content.append(&nc);
+        let cards_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        self.populate_checks_cards(&cards_box, s);
+        self.content.append(&cards_box);
+        *self.checks_cards_box.borrow_mut() = Some(cards_box);
+        self.content.append(&crate::views::checks_why_card(self));
+    }
+
+    fn populate_checks_cards(self: &Rc<Self>, target: &gtk::Box, s: &Snapshot) {
+        let cfg = self.cfg.borrow().clone();
+        // Urgency order: failures first, probe matrix, VPN DNS/transport, counters, resolver.
+        if let Some(trouble) = crate::views::checks_trouble_card(s, &cfg) {
+            target.append(&trouble);
+        }
+        if let Some(matrix) = crate::views::checks_probe_matrix(s, &cfg) {
+            target.append(&matrix);
         }
         let up: Vec<&ProfileView> = s
             .profiles
             .iter()
             .filter(|p| p.phase != Phase::Off)
             .collect();
-        if up.is_empty() {
-            let c = card(&[]);
-            c.append(&wrapped("Nothing is connected. Checks run a few seconds after a tunnel comes up, every couple of minutes while it is up, after a resume, and when you press k.", &["dim"]));
-            self.content.append(&c);
-            return;
-        }
-        for p in up {
-            let c = card(&[]);
-            let row = heading(&format!("{} \u{b7} PROBES", p.name.to_uppercase()), "");
-            let when_l = label("", &["t-label"]);
-            row.append(&when_l);
+        for p in &up {
+            let c = kit::card(None, Emphasis::Quiet);
+            let when_l = widgets::label("", &["k-label", "num"]);
             let at = p.checks.as_ref().map(|ch| ch.at);
             self.tickers.borrow_mut().push(Ticker {
-                label: when_l,
+                label: when_l.clone(),
                 text: Box::new(move |now| match at {
                     Some(a) => format!("CHECKED {}", ago(now - a).to_uppercase()),
                     None => "NOT CHECKED YET".into(),
                 }),
             });
-            c.append(&row);
-            match &p.checks {
-                Some(ch) if !ch.probes.is_empty() => {
-                    for pr in &ch.probes {
-                        c.append(&probe_row(pr, &ch.device));
-                    }
-                }
-                Some(_) => c.append(&wrapped("This profile names no probes; add some to tell a stale tunnel from an idle one.", &["dim"])),
-                None => c.append(&label(
-                    match (p.busy.as_deref(), p.phase) {
-                        (Some("checking"), _) => "checking\u{2026}",
-                        (_, Phase::Held | Phase::Stale) => "waiting for the first check",
-                        _ => "nothing is checked while it is not connected",
-                    },
-                    &["dim"],
-                )),
-            }
+            c.append(&kit::heading(
+                &format!("{} \u{b7} DNS & TRANSPORT", p.name.to_uppercase()),
+                Some(when_l.upcast_ref()),
+                None,
+            ));
             if let Some(ch) = &p.checks
                 && let Some(dev) = p
                     .session
@@ -1915,84 +2420,100 @@ impl Board {
                     .map(|x| x.device.as_str())
                     .filter(|d| !d.is_empty())
             {
-                {
-                    c.append(&heading(&format!("DNS ON {}", dev.to_uppercase()), ""));
-                    match &ch.dns {
-                        Some(dns) => {
-                            let missing =
-                                |what: &str| ch.dns_missing.iter().any(|m| m.contains(what));
-                            for (have, what, right) in [
-                                (&dns.servers, "resolver", "resolvers"),
-                                (&dns.domains, "zone", "domains"),
-                            ] {
-                                if !have.is_empty() {
-                                    c.append(&mark_row(
-                                        (!missing(what)).then_some(true),
-                                        &have.join(" "),
-                                        right,
-                                    ));
-                                }
-                            }
-                            for m in &ch.dns_missing {
-                                c.append(&mark_row(Some(false), &format!("missing {m}"), ""));
-                            }
-                            if dns.servers.is_empty()
-                                && dns.domains.is_empty()
-                                && ch.dns_missing.is_empty()
-                            {
-                                c.append(&label("nothing set, and nothing expected", &["dim"]));
-                            }
-                            if ch.dns_applied {
-                                c.append(&label("Tablet set these itself (apply_dns)", &["dim"]));
-                            }
-                            if let Some(e) = &ch.dns_error {
-                                c.append(&wrapped(e, &["reason", "stop"]));
+                c.append(&kit::section_kicker(&format!(
+                    "DNS ON {}",
+                    dev.to_uppercase()
+                )));
+                match &ch.dns {
+                    Some(dns) => {
+                        let missing = |what: &str| ch.dns_missing.iter().any(|m| m.contains(what));
+                        for (have, what, right) in [
+                            (&dns.servers, "resolver", "resolvers"),
+                            (&dns.domains, "zone", "domains"),
+                        ] {
+                            if !have.is_empty() {
+                                c.append(&kit::mark_row(
+                                    if missing(what) { Mark::Fail } else { Mark::Ok },
+                                    &have.join(" "),
+                                    right,
+                                    None,
+                                ));
                             }
                         }
-                        None => c.append(&wrapped(
-                            &match &ch.dns_unknown {
-                                Some(why) => format!("not checked: {why}"),
-                                None => "this profile names no resolvers or zones".into(),
-                            },
-                            &["dim"],
-                        )),
+                        for m in &ch.dns_missing {
+                            c.append(&kit::mark_row(
+                                Mark::Fail,
+                                &format!("missing {m}"),
+                                "",
+                                None,
+                            ));
+                        }
+                        if dns.servers.is_empty()
+                            && dns.domains.is_empty()
+                            && ch.dns_missing.is_empty()
+                        {
+                            c.append(&kit::label("nothing set, and nothing expected", &["dim"]));
+                        }
+                        if ch.dns_applied {
+                            c.append(&kit::badge_row([kit::badge(
+                                "apply_dns \u{2713}",
+                                KTone::Go,
+                            )
+                            .upcast()]));
+                        }
+                        if let Some(e) = &ch.dns_error {
+                            c.append(&wrapped(e, &["reason", "k-stop"]));
+                        }
                     }
+                    None => c.append(&wrapped(
+                        &match &ch.dns_unknown {
+                            Some(why) => format!("not checked: {why}"),
+                            None => "this profile names no resolvers or zones".into(),
+                        },
+                        &["dim"],
+                    )),
                 }
             }
             if let Some(sess) = &p.session {
-                c.append(&heading("OPENVPN3'S COUNTERS", ""));
-                c.append(&mark_row(
-                    None,
-                    &format!(
-                        "{} in, {} out",
-                        bytes(sess.stat("BYTES_IN") as f64),
-                        bytes(sess.stat("BYTES_OUT") as f64)
+                let kt = sess.stat("KEEPALIVE_TIMEOUT");
+                let rc = sess.stat("N_RECONNECT");
+                let af = sess.stat("AUTH_FAILED");
+                let rows = [
+                    (
+                        "Bytes in / out",
+                        format!(
+                            "{} / {}",
+                            bytes(sess.stat("BYTES_IN") as f64),
+                            bytes(sess.stat("BYTES_OUT") as f64)
+                        ),
+                        None,
                     ),
-                    "transport",
-                ));
-                let (talks, text) = match (p.silent_for, p.phase) {
-                    (Some(q), _) => (
-                        Some(false),
-                        format!("nothing from the server for {}", span(q)),
+                    (
+                        "Server",
+                        match (p.silent_for, p.phase) {
+                            (Some(q), _) => format!("silent {}", span(q)),
+                            (None, Phase::Held) => "talking".into(),
+                            _ => "idle".into(),
+                        },
+                        match (p.silent_for, p.phase) {
+                            (Some(_), _) => Some(KTone::Stop),
+                            (None, Phase::Held) => Some(KTone::Go),
+                            _ => None,
+                        },
                     ),
-                    (None, Phase::Held) => (Some(true), "the server is talking".into()),
-                    _ => (None, "not up, so the server says nothing".into()),
-                };
-                c.append(&mark_row(talks, &text, ""));
-                c.append(&mark_row(
-                    None,
-                    &format!(
-                        "{} keepalive timeouts, {} reconnects",
-                        sess.stat("KEEPALIVE_TIMEOUT"),
-                        sess.stat("N_RECONNECT")
+                    (
+                        "Keepalive / reconn",
+                        format!("{kt} / {rc}"),
+                        (kt > 0).then_some(KTone::Caution),
                     ),
-                    "",
-                ));
-                if sess.stat("AUTH_FAILED") > 0 {
-                    c.append(&mark_row(
-                        (!p.phase.up()).then_some(false),
-                        "the server refused a sign-in",
+                ];
+                c.append(&kit::kv(&rows));
+                if af > 0 {
+                    c.append(&kit::mark_row(
+                        if p.phase.up() { Mark::Note } else { Mark::Fail },
+                        "server refused a sign-in",
                         "AUTH_FAILED",
+                        Some(KTone::Stop),
                     ));
                 }
             }
@@ -2016,36 +2537,47 @@ impl Board {
                 ));
                 c.append(&btns);
             }
-            self.content.append(&c);
+            target.append(&c);
         }
+        if up.is_empty() && s.network.lan.is_none() {
+            let c = kit::card(None, Emphasis::Quiet);
+            c.append(&wrapped("Nothing is connected. Checks run after a tunnel or link comes up, every couple of minutes, after a resume, and when you press k.", &["dim"]));
+            target.append(&c);
+        }
+        if let Some(counters) = crate::views::checks_counters_card(s) {
+            target.append(&counters);
+        }
+        target.append(&crate::views::checks_resolved_card(s));
     }
 
     fn render_doctor(self: &Rc<Self>, s: &Snapshot) {
         let d = &s.doctor;
-        let c = card(if d.broken() { &["stop"] } else { &[] });
-        let row = heading("OPENVPN3", "");
-        let (state, class) = if d.unsupported.is_some() {
-            ("NO DRIVER", "idle")
+        let (state, tone, emphasis) = if d.unsupported.is_some() {
+            ("NO DRIVER", KTone::Idle, Emphasis::Quiet)
         } else if d.not_installed {
-            ("NOT FOUND", "stop")
+            ("NOT FOUND", KTone::Stop, Emphasis::Tint)
         } else if d.broken() {
-            ("BROKEN", "stop")
+            ("BROKEN", KTone::Stop, Emphasis::Tint)
         } else if !d.outdated.is_empty() {
-            ("OUTDATED", "caution")
+            ("OUTDATED", KTone::Caution, Emphasis::Tint)
         } else if d.checked == 0 {
-            ("NOT CHECKED", "idle")
+            ("NOT CHECKED", KTone::Idle, Emphasis::Quiet)
         } else {
-            ("FINE", "frost")
+            ("FINE", KTone::Go, Emphasis::Quiet)
         };
-        row.append(&label(state, &["t-label", "phase", class]));
-        c.append(&row);
+        let c = kit::card(Some(tone), emphasis);
+        let pill = kit::badge(state, tone);
+        c.append(&kit::heading("OPENVPN3", Some(pill.upcast_ref()), None));
         c.append(&wrapped(&d.summary(), &[]));
         if d.at > 0.0 {
-            c.append(&label(&format!("looked {}", when(d.at, s.now)), &["dim"]));
+            c.append(&kit::label(
+                &format!("looked {}", when(d.at, s.now)),
+                &["dim", "k-sub"],
+            ));
         }
         for (bin, lib) in &d.missing {
             let short = bin.rsplit('/').next().unwrap_or(bin);
-            c.append(&mark_row(Some(false), lib, short));
+            c.append(&kit::mark_row(Mark::Fail, lib, short, Some(KTone::Stop)));
         }
         if d.broken() {
             c.append(&wrapped(
@@ -2054,7 +2586,12 @@ impl Board {
             ));
         }
         for svc in &d.outdated {
-            c.append(&mark_row(None, svc, "old binary"));
+            c.append(&kit::mark_row(
+                Mark::Warn,
+                svc,
+                "old binary",
+                Some(KTone::Caution),
+            ));
         }
         if !d.outdated.is_empty() {
             c.append(&wrapped("These openvpn3 services still run code that has been replaced. They restart when idle; the next session may need them restarted (`sudo pkill -f openvpn3-service-`).", &["dim"]));
@@ -2077,28 +2614,30 @@ impl Board {
         c.append(&btns);
         self.content.append(&c);
 
-        let cfgc = card(&[]);
-        cfgc.append(&heading("SETUP", ""));
+        let cfgc = kit::card(None, Emphasis::Quiet);
+        cfgc.append(&kit::heading("SETUP", None, None));
         match &s.config_error {
-            Some(e) => cfgc.append(&mark_row(Some(false), e, "config")),
-            None => cfgc.append(&mark_row(
-                Some(true),
+            Some(e) => cfgc.append(&kit::mark_row(Mark::Fail, e, "config", Some(KTone::Stop))),
+            None => cfgc.append(&kit::mark_row(
+                Mark::Ok,
                 &format!(
                     "{} profile{}",
                     s.profiles.len(),
                     if s.profiles.len() == 1 { "" } else { "s" }
                 ),
                 "config",
+                None,
             )),
         }
-        cfgc.append(&mark_row(
-            s.openvpn3.then_some(true),
+        cfgc.append(&kit::mark_row(
+            if s.openvpn3 { Mark::Ok } else { Mark::Note },
             if s.openvpn3 {
                 "session manager running"
             } else {
                 "session manager idle (starts with a session)"
             },
             "",
+            None,
         ));
         self.content.append(&cfgc);
         self.content
@@ -2106,34 +2645,51 @@ impl Board {
     }
 
     fn render_history(&self, s: &Snapshot) {
-        let c = card(&[]);
-        c.append(&heading("WHAT HAPPENED", "NEWEST FIRST"));
+        let c = kit::card(None, Emphasis::Quiet);
+        let badge = kit::badge("NEWEST FIRST", KTone::Idle);
+        c.append(&kit::heading(
+            "WHAT HAPPENED",
+            Some(badge.upcast_ref()),
+            None,
+        ));
         if s.history.is_empty() {
-            c.append(&label("Nothing yet.", &["dim"]));
+            c.append(&kit::label("Nothing yet.", &["dim"]));
         }
+        let mut last_day: Option<String> = None;
         for e in &s.history {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            let class = match e.what.as_str() {
-                "connected" | "reconnected" | "recovered" | "repaired" => "frost",
-                "stale" | "failed" | "dropped" | "broken" => "stop",
-                "reconnecting" | "signin" => "caution",
-                _ => "idle",
+            let title = day_heading(e.at, s.now);
+            if last_day.as_deref() != Some(title.as_str()) {
+                last_day = Some(title.clone());
+                c.append(&kit::label(&title, &["k-day-sep"]));
+            }
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+            let tone = match e.what.as_str() {
+                "recovered" | "repaired" => KTone::Go,
+                "connected" | "reconnected" => KTone::Frost,
+                "stale" | "failed" | "dropped" | "broken" => KTone::Stop,
+                "reconnecting" | "signin" => KTone::Caution,
+                _ => KTone::Idle,
             };
+            let dot = kit::label(DOT, &["k-mark", tone.class()]);
+            dot.set_valign(gtk::Align::Center);
+            row.append(&dot);
             let who = if e.profile.is_empty() {
                 "openvpn3"
             } else {
                 &e.profile
             };
-            let w = label(
+            let w = kit::label(
                 &format!("{who} {}", tablet_core::text::happened(&e.what)),
-                &["what", class],
+                &["what", tone.class()],
             );
             w.set_hexpand(true);
             row.append(&w);
-            row.append(&label(&when(e.at, s.now), &["dim", "num"]));
+            row.append(&kit::label(&hhmm(e.at), &["dim", "num", "k-sub"]));
             c.append(&row);
             if !e.detail.is_empty() {
-                c.append(&wrapped(&e.detail, &["dim", "reason"]));
+                let d = wrapped(&e.detail, &["dim", "reason"]);
+                d.set_margin_start(21);
+                c.append(&d);
             }
         }
         self.content.append(&c);
@@ -2310,6 +2866,12 @@ mod tests {
         let (tx, _rx) = async_channel::unbounded();
         app.connect_activate(move |app| {
             let board = Board::new(app, tx.clone(), true);
+            bar_anchor::look::install(
+                board.drawer().window(),
+                "tablet",
+                include_str!("style.css"),
+                None,
+            );
             board.drawer().window().present();
             pump(50);
 
@@ -2461,8 +3023,372 @@ mod tests {
                 "filter must keep focus with selected form open"
             );
 
-            // Full rebuild with non-empty saved filter keeps focus on a named join button.
+            // 3c. Half-typed passphrase and Auto-connect choice survive filter edit while AP remains visible.
+            board
+                .wifi_pw
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .set_text("halfpass");
+            board
+                .wifi_auto
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .set_active(false);
+            fe.set_text("Lab-");
+            pump(250);
+            assert_eq!(
+                board.wifi_pw.borrow().as_ref().unwrap().text(),
+                "halfpass",
+                "typed passphrase must survive filter narrowing"
+            );
+            assert!(
+                !board.wifi_auto.borrow().as_ref().unwrap().is_active(),
+                "Auto-connect choice must survive filter narrowing"
+            );
+
+            // 3c-switch (R4-1). Switching APs or opening Hidden never leaks a typed passphrase.
+            fe.set_text("");
+            pump(250);
+            assert_eq!(
+                board.wifi_pw.borrow().as_ref().unwrap().text(),
+                "halfpass"
+            );
+            board.set_wifi_selected(Some("Home-5G".into()));
+            pump(30);
+            assert_eq!(
+                board.wifi_pw.borrow().as_ref().unwrap().text(),
+                "",
+                "switching AP selection must never carry over previous AP passphrase"
+            );
+            assert!(
+                board.wifi_pw_draft.borrow().is_none(),
+                "wifi_pw_draft must stay empty after switching AP selection"
+            );
+            board
+                .wifi_pw
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .set_text("secret2");
+            board.toggle_hidden_wifi();
+            pump(30);
+            assert!(board.wifi_hidden_open());
+            assert!(
+                board.wifi_pw.borrow().is_none(),
+                "opening hidden form must drop AP password entry"
+            );
+            assert!(
+                board.wifi_pw_draft.borrow().is_none(),
+                "opening hidden form must not re-stash AP passphrase"
+            );
+            board.toggle_hidden_wifi();
+            pump(30);
+            // Restore Lab-WPA3 selected with "halfpass" for the 3c-post radio sync check.
+            board.set_wifi_selected(Some("Lab-WPA3".into()));
+            pump(30);
+            board
+                .wifi_pw
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .set_text("halfpass");
+
+            // 3c-post (R3-1). Radio switch still syncs from snapshots while AP form is open.
+            let mut off_snap = make_snap(both.clone(), true);
+            off_snap.network.wifi.powered = false;
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(off_snap),
+            }));
+            pump(30);
+            let sw = board.wifi_radio.borrow().as_ref().unwrap().0.clone();
+            assert!(
+                !sw.state() && !sw.is_active(),
+                "radio switch must sync powered=false while AP form is open"
+            );
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(both.clone(), true)),
+            }));
+            pump(30);
+            assert!(sw.state() && sw.is_active());
+
+            // 3d. Hidden form stays open while scan list updates in place.
+            board.set_wifi_filter_raw(String::new());
             board.set_wifi_selected(None);
+            pump(30);
+            board.toggle_hidden_wifi();
+            pump(30);
+            assert!(board.wifi_hidden_open());
+            let mut three = both.clone();
+            three.push(net("Fresh-AP", WifiSecurity::Open, false));
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(three, true)),
+            }));
+            pump(50);
+            assert!(board.wifi_hidden_open());
+            assert!(
+                named(&board.content, "wifi:join:Fresh-AP").is_some(),
+                "new scan result must appear while hidden form is open"
+            );
+
+            // 3e. Backend going to "none" clears hidden/selected state.
+            let mut no_backend = make_snap(vec![], false);
+            no_backend.network.wifi.backend = "none".into();
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(no_backend),
+            }));
+            board.built.borrow_mut().clear();
+            board.render();
+            pump(30);
+            assert!(!board.wifi_hidden_open());
+            assert_eq!(board.wifi_selected(), None);
+
+            // 4. Rule 10 fit check: 32-char SSID + all badges must fit <= configured width (400px default).
+            let mut fit_snap = make_snap(
+                vec![WifiNetwork {
+                    id: "long".into(),
+                    ssid: "Corporate-Guest-Conference-WiFi1".into(),
+                    band: "6 GHz".into(),
+                    rssi_dbm: -71,
+                    security: WifiSecurity::Enterprise,
+                    connected: false,
+                    saved: true,
+                    portal: true,
+                    auto_connect: true,
+                    ..Default::default()
+                }],
+                false,
+            );
+            fit_snap.network.online = true;
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(fit_snap),
+            }));
+            board.set_wifi_filter_raw(String::new());
+            board.built.borrow_mut().clear();
+            board.render();
+            pump(60);
+            let (min_w, _, _, _) = board.panel.measure(gtk::Orientation::Horizontal, -1);
+            let cap = (board.cfg.borrow().drawer.width as i32).max(400);
+            assert!(
+                min_w <= cap,
+                "panel min width {min_w}px exceeded cap {cap}px with 32-char SSID + badges"
+            );
+
+            // 5. Checks `why` input keeps focus while cards above it update live.
+            board.set_tab(Tab::Checks);
+            pump(40);
+            let why_in = named(&board.content, "checks:why:input").expect("why entry");
+            assert!(why_in.grab_focus());
+            let mut fail_snap = make_snap(both.clone(), false);
+            fail_snap.network.lan = Some(tablet_core::network::LanCheck {
+                probes: vec![tablet_core::checks::Probe {
+                    target: "api.example:443".into(),
+                    ok: false,
+                    error: Some("no address (the name did not resolve)".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(fail_snap),
+            }));
+            pump(40);
+            assert!(
+                board.focus_in_why(),
+                "checks:why:input must keep focus across snapshot refresh"
+            );
+            fn has_label_text(root: &gtk::Widget, needle: &str) -> bool {
+                if let Some(l) = root.downcast_ref::<gtk::Label>()
+                    && l.text().contains(needle)
+                {
+                    return true;
+                }
+                let mut c = root.first_child();
+                while let Some(ch) = c {
+                    if has_label_text(&ch, needle) {
+                        return true;
+                    }
+                    c = ch.next_sibling();
+                }
+                false
+            }
+            assert!(
+                has_label_text(board.content.upcast_ref(), "NEEDS ATTENTION"),
+                "Checks cards above `why` must refresh live even while why input has focus"
+            );
+
+            // 6. All 6 tabs satisfy Rule 10 (<= 400px) and Rule 8 (>= 10.4px font floor)
+            // even with long polkit DNS error, unresolved probe, 32-char SSID, and 2 tunnels.
+            let mut stress = make_snap(
+                vec![WifiNetwork {
+                    id: "long".into(),
+                    ssid: "Corporate-Guest-Conference-WiFi1".into(),
+                    band: "6 GHz".into(),
+                    rssi_dbm: -71,
+                    security: WifiSecurity::Enterprise,
+                    connected: false,
+                    saved: true,
+                    portal: true,
+                    auto_connect: true,
+                    ..Default::default()
+                }],
+                true,
+            );
+            stress.now = 1_767_024_000.0;
+            stress.network.online = true;
+            stress.network.default_device = Some("eth0".into());
+            stress.network.default_gateway = Some("192.0.2.1".into());
+            stress.network.links = vec![
+                tablet_core::network::LinkView {
+                    name: "eth0".into(),
+                    kind: tablet_core::network::LinkKind::Ethernet,
+                    carrier: true,
+                    default_route: true,
+                    addrs: vec!["192.0.2.10/24".into()],
+                    speed_mbps: Some(2500),
+                    mtu: 1500,
+                    ..Default::default()
+                },
+                tablet_core::network::LinkView {
+                    name: "tun0".into(),
+                    kind: tablet_core::network::LinkKind::Vpn,
+                    carrier: true,
+                    addrs: vec!["10.8.0.2/24".into()],
+                    mtu: 1500,
+                    ..Default::default()
+                },
+                tablet_core::network::LinkView {
+                    name: "wg0".into(),
+                    kind: tablet_core::network::LinkKind::WireGuard,
+                    carrier: true,
+                    addrs: vec!["10.9.0.2/24".into()],
+                    mtu: 1420,
+                    ..Default::default()
+                },
+            ];
+            stress.network.lan = Some(tablet_core::network::LanCheck {
+                probes: vec![tablet_core::checks::Probe {
+                    target: "192.0.2.1:53".into(),
+                    ok: true,
+                    ms: 1,
+                    ..Default::default()
+                }],
+                dns_ok: Some(true),
+                dns_ms: Some(1),
+                portal_ms: Some(25),
+                ..Default::default()
+            });
+            stress.profiles = vec![ProfileView {
+                name: "work".into(),
+                phase: Phase::Held,
+                health: tablet_core::checks::Health::Failing,
+                session: Some(tablet_core::openvpn::Session {
+                    device: "tun0".into(),
+                    ..Default::default()
+                }),
+                checks: Some(tablet_core::checks::Report {
+                    device: "tun0".into(),
+                    probes: vec![tablet_core::checks::Probe {
+                        target: "api.corp.example:443".into(),
+                        ok: false,
+                        error: Some("no address (the name did not resolve)".into()),
+                        ..Default::default()
+                    }],
+                    dns_error: Some(
+                        "Not authorized to manipulate DNS settings on tun0: polkit rule org.freedesktop.resolve1.set-dns-servers denied by policy (install /etc/polkit-1/rules.d/50-tablet.rules)".into(),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }];
+            stress.history = vec![
+                tablet_core::model::Entry {
+                    at: stress.now - 300.0,
+                    profile: "work".into(),
+                    what: "recovered".into(),
+                    detail: "probes healthy again".into(),
+                },
+                tablet_core::model::Entry {
+                    at: stress.now - 86_400.0,
+                    profile: "work".into(),
+                    what: "dropped".into(),
+                    detail: "keepalive timeout".into(),
+                },
+            ];
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(stress),
+            }));
+
+            fn check_font_floor(root: &gtk::Widget, tab: Tab) {
+                if !root.is_visible() {
+                    return;
+                }
+                if let Some(l) = root.downcast_ref::<gtk::Label>()
+                    && !l.text().is_empty()
+                    && let Some(fd) = l.pango_context().font_description()
+                {
+                    let raw = fd.size() as f64 / gtk::pango::SCALE as f64;
+                    let px = if fd.is_size_absolute() {
+                        raw
+                    } else {
+                        raw * 96.0 / 72.0
+                    };
+                    assert!(
+                        px >= 10.4,
+                        "tab {tab:?}: label {:?} resolved to {px:.2}px (< 10.4px floor)",
+                        l.text()
+                    );
+                }
+                let mut c = root.first_child();
+                while let Some(ch) = c {
+                    check_font_floor(&ch, tab);
+                    c = ch.next_sibling();
+                }
+            }
+            let cap = (board.cfg.borrow().drawer.width as i32).max(400);
+            for tab in Tab::ALL {
+                board.set_tab(tab);
+                board.built.borrow_mut().clear();
+                board.render();
+                pump(50);
+                let (min_w, _, _, _) = board.panel.measure(gtk::Orientation::Horizontal, -1);
+                assert!(
+                    min_w <= cap,
+                    "tab {tab:?}: panel min width {min_w}px exceeded cap {cap}px"
+                );
+                check_font_floor(board.panel.upcast_ref(), tab);
+            }
+
+            // 7. S1 + S2: radio switch requires settle + press-again for off,
+            // and Enter on focused Switch is handled by the Switch (never primary).
+            board.set_tab(Tab::Wifi);
+            board.built.borrow_mut().clear();
+            board.render();
+            pump(40);
+            let radio = named(&board.content, "wifi:radio")
+                .expect("wifi:radio switch")
+                .downcast::<gtk::Switch>()
+                .expect("wifi:radio is Switch");
+            assert!(radio.grab_focus());
+            assert!(
+                board.activatable_focused(),
+                "focused Switch must block drawer primary Enter"
+            );
+            assert!(
+                !board.toggle_wifi_radio(false),
+                "first/unsettled toggle off must not succeed immediately"
+            );
+            assert!(radio.state(), "radio switch must remain on until snapshot");
+
+            // Full rebuild with non-empty saved filter keeps focus on a named join button.
+            board.set_tab(Tab::Wifi);
+            board.set_wifi_filter_raw("Lab".into());
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(both, false)),
+            }));
+            board.built.borrow_mut().clear();
+            board.render();
             pump(50);
             let join_btn = named(&board.content, "wifi:join:Lab-WPA3").expect("join button");
             assert!(join_btn.grab_focus());

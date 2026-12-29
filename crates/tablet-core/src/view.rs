@@ -2,9 +2,168 @@
 //! the rules have tests: which profile the lamp is about and the one action
 //! that fits it.
 
+use crate::checks::{Probe, parse_target};
+use crate::config::LanPeer;
 use crate::model::{Phase, ProfileView, Snapshot};
+use crate::network::{LanCheck, LinkView, PortalState, WifiState};
 use crate::protocol::Request;
 use crate::text::span;
+
+/// Semantic tone for cards and status indicators, independent of toolkit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardTone {
+    Go,
+    Caution,
+    Burn,
+    Stop,
+    Frost,
+    Idle,
+}
+
+/// Computes the honest visual tone for an Ethernet link card.
+/// A link with carrier still reads `Caution` when LAN probes/DNS fail or speed
+/// is degraded, `Burn` under a captive portal, and `Stop`/`Idle` without carrier.
+pub fn ethernet_tone(link: &LinkView, lan: Option<&LanCheck>, online: bool) -> CardTone {
+    if !link.carrier {
+        return if online {
+            CardTone::Idle
+        } else {
+            CardTone::Stop
+        };
+    }
+    if link.default_route
+        && let Some(l) = lan
+    {
+        if l.portal.is_captive() {
+            return CardTone::Burn;
+        }
+        if l.failed() > 0 || l.dns_ok == Some(false) || matches!(l.portal, PortalState::Suspected) {
+            return CardTone::Caution;
+        }
+    }
+    if link.degraded_speed {
+        return CardTone::Caution;
+    }
+    CardTone::Go
+}
+
+/// Computes the honest visual tone for a Wi-Fi summary or active card.
+/// Under a captive portal on the active link, Wi-Fi never reads green.
+pub fn wifi_tone(wifi: &WifiState, lan: Option<&LanCheck>, on_default: bool) -> CardTone {
+    if wifi.active_ssid.is_some() {
+        if on_default && let Some(l) = lan {
+            if l.portal.is_captive() {
+                return CardTone::Burn;
+            }
+            if l.failed() > 0
+                || l.dns_ok == Some(false)
+                || matches!(l.portal, PortalState::Suspected)
+            {
+                return CardTone::Caution;
+            }
+        }
+        return CardTone::Go;
+    }
+    if wifi.rfkill_blocked {
+        CardTone::Caution
+    } else {
+        CardTone::Idle
+    }
+}
+
+/// Short uppercase status badge text for a Wi-Fi card.
+pub fn wifi_status_label(
+    wifi: &WifiState,
+    lan: Option<&LanCheck>,
+    on_default: bool,
+) -> &'static str {
+    if wifi.active_ssid.is_some() {
+        if on_default && let Some(l) = lan {
+            if l.portal.is_captive() {
+                return "SIGN IN REQUIRED";
+            }
+            if l.failed() > 0
+                || l.dns_ok == Some(false)
+                || matches!(l.portal, PortalState::Suspected)
+            {
+                return "DEGRADED";
+            }
+        }
+        return "CONNECTED";
+    }
+    if wifi.rfkill_blocked {
+        "RFKILL BLOCKED"
+    } else if wifi.powered {
+        "RADIO ON"
+    } else {
+        "STANDBY"
+    }
+}
+
+/// Extracts the bare host portion of a probe target (`host:port`, `[v6]:port`, or bare host).
+pub fn probe_host(target: &str) -> String {
+    match parse_target(target) {
+        Ok((host, _)) => host,
+        Err(_) => target.to_string(),
+    }
+}
+
+/// Matches a probe target against configured `[[network.peer]]` entries by host or name.
+pub fn peer_for_probe<'a>(target: &str, peers: &'a [LanPeer]) -> Option<&'a LanPeer> {
+    let host = probe_host(target);
+    peers
+        .iter()
+        .find(|p| p.host.eq_ignore_ascii_case(&host) || p.name.eq_ignore_ascii_case(&host))
+}
+
+/// Friendly display name for a LAN probe (configured peer name when matched, else host).
+pub fn probe_display_name(target: &str, peers: &[LanPeer]) -> String {
+    if let Some(peer) = peer_for_probe(target, peers) {
+        return peer.name.clone();
+    }
+    probe_host(target)
+}
+
+/// Finds the live LAN probe matching a configured peer by either its host or name.
+pub fn probe_for_peer<'a>(peer: &LanPeer, lan: Option<&'a LanCheck>) -> Option<&'a Probe> {
+    let lan = lan?;
+    lan.probes.iter().find(|pr| {
+        let host = probe_host(&pr.target);
+        host.eq_ignore_ascii_case(&peer.host) || host.eq_ignore_ascii_case(&peer.name)
+    })
+}
+
+/// Total failing/degraded items across LAN, portal, and active VPN checks.
+/// Shown as a failure count badge on the Checks tab only when non-zero.
+pub fn checks_failed_count(s: &Snapshot) -> u32 {
+    let mut n = 0u32;
+    if let Some(lan) = &s.network.lan {
+        n += lan.failed() as u32;
+        if lan.dns_ok == Some(false) {
+            n += 1;
+        }
+        if !matches!(lan.portal, PortalState::Clear) {
+            n += 1;
+        }
+    }
+    for p in s.profiles.iter().filter(|p| p.phase != Phase::Off) {
+        if let Some(ch) = &p.checks {
+            n += ch
+                .probes
+                .iter()
+                .filter(|pr| !pr.ok || pr.bypasses(&ch.device))
+                .count() as u32;
+            n += ch.dns_missing.len() as u32;
+            if ch.dns_error.is_some() {
+                n += 1;
+            }
+            if ch.no_device.is_some() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
 
 /// How badly a profile wants attention; the lamp shows the most urgent.
 fn urgency(p: &ProfileView) -> u8 {
@@ -255,6 +414,12 @@ pub fn chip(s: &Snapshot) -> String {
 
 /// What the keys do right now, as (key, what it does) for the footer.
 pub fn hints(s: &Snapshot) -> Vec<(&'static str, &'static str)> {
+    hints_for_tab(s, "now")
+}
+
+/// Tab-aware footer key hints. Keeps shortcuts accurate per tab without adding
+/// conflicting single-letter bindings.
+pub fn hints_for_tab(s: &Snapshot, tab: &str) -> Vec<(&'static str, &'static str)> {
     let mut keys = vec![];
     if let Some(a) = primary(s) {
         keys.push(("Enter", a.short));
@@ -266,10 +431,15 @@ pub fn hints(s: &Snapshot) -> Vec<(&'static str, &'static str)> {
     if reconnect_key(s).is_some() && !enter_does {
         keys.push(("r", "reconnect"));
     }
-    if s.profiles.iter().any(|p| p.phase.up()) || s.network.online {
+    if tab == "wifi" {
+        keys.push(("arrows", "move"));
+    }
+    if matches!(tab, "now" | "checks" | "map")
+        && (s.profiles.iter().any(|p| p.phase.up()) || s.network.online)
+    {
         keys.push(("k", "check"));
     }
-    if s.network.wifi.device.is_some() {
+    if tab != "wifi" && s.network.wifi.device.is_some() {
         keys.push(("w", "wi-fi"));
     }
     keys.push(("1-6", "tabs"));
@@ -570,5 +740,157 @@ mod tests {
         lab.default = true;
         let s = snap(vec![profile("work", Phase::Off), lab]);
         assert_eq!(subject(&s).unwrap().name, "lab");
+    }
+
+    #[test]
+    fn ethernet_and_wifi_tones_reflect_real_health() {
+        let mut eth = LinkView {
+            name: "eth0".into(),
+            carrier: true,
+            default_route: true,
+            ..Default::default()
+        };
+        let mut lan = LanCheck {
+            probes: vec![Probe {
+                target: "192.0.2.1:53".into(),
+                ok: true,
+                ms: 1,
+                ..Default::default()
+            }],
+            portal: PortalState::Clear,
+            dns_ok: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(ethernet_tone(&eth, Some(&lan), true), CardTone::Go);
+
+        // Failing probe degrades the link tone even when carrier is up.
+        lan.probes[0].ok = false;
+        assert_eq!(ethernet_tone(&eth, Some(&lan), true), CardTone::Caution);
+
+        // Captive portal overrides connected Wi-Fi and Ethernet to burn.
+        lan.portal = PortalState::Captive {
+            portal_host: "login.example".into(),
+        };
+        assert_eq!(ethernet_tone(&eth, Some(&lan), true), CardTone::Burn);
+        let wifi = WifiState {
+            powered: true,
+            active_ssid: Some("Cafe-Guest".into()),
+            ..Default::default()
+        };
+        assert_eq!(wifi_tone(&wifi, Some(&lan), true), CardTone::Burn);
+        assert_eq!(
+            wifi_status_label(&wifi, Some(&lan), true),
+            "SIGN IN REQUIRED"
+        );
+        // On a non-default Wi-Fi link, LAN portal does not taint it; when default is clear, Go.
+        assert_eq!(wifi_tone(&wifi, Some(&lan), false), CardTone::Go);
+        lan.portal = PortalState::Clear;
+        lan.probes[0].ok = true;
+        assert_eq!(wifi_tone(&wifi, Some(&lan), true), CardTone::Go);
+        assert_eq!(wifi_status_label(&wifi, Some(&lan), true), "CONNECTED");
+
+        // No carrier reads Stop when whole host is offline, Idle when another link is online.
+        eth.carrier = false;
+        assert_eq!(ethernet_tone(&eth, Some(&lan), false), CardTone::Stop);
+        assert_eq!(ethernet_tone(&eth, Some(&lan), true), CardTone::Idle);
+    }
+
+    #[test]
+    fn peer_matching_handles_ipv4_ipv6_and_names() {
+        let peers = vec![
+            LanPeer {
+                name: "nas".into(),
+                host: "192.0.2.51".into(),
+                note: "storage".into(),
+            },
+            LanPeer {
+                name: "v6box".into(),
+                host: "fd00::1".into(),
+                note: "ipv6".into(),
+            },
+        ];
+        assert_eq!(probe_display_name("192.0.2.51:443", &peers), "nas");
+        assert_eq!(probe_display_name("nas:443", &peers), "nas");
+        assert_eq!(probe_display_name("[fd00::1]:22", &peers), "v6box");
+        assert_eq!(probe_display_name("[fd00::2]:22", &peers), "fd00::2");
+
+        let lan = LanCheck {
+            probes: vec![
+                Probe {
+                    target: "192.0.2.51:443".into(),
+                    ok: true,
+                    ms: 1,
+                    ..Default::default()
+                },
+                Probe {
+                    target: "[fd00::1]:22".into(),
+                    ok: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(probe_for_peer(&peers[0], Some(&lan)).unwrap().ms, 1);
+        assert!(!probe_for_peer(&peers[1], Some(&lan)).unwrap().ok);
+    }
+
+    #[test]
+    fn checks_failed_count_tallies_lan_portal_and_vpn_issues() {
+        let mut s = snap(vec![profile("work", Phase::Held)]);
+        s.network.lan = Some(LanCheck {
+            probes: vec![Probe {
+                target: "192.0.2.1:53".into(),
+                ok: false,
+                ..Default::default()
+            }],
+            portal: PortalState::Captive {
+                portal_host: "login.example".into(),
+            },
+            dns_ok: Some(false),
+            ..Default::default()
+        });
+        s.profiles[0].checks = Some(crate::checks::Report {
+            device: "tun0".into(),
+            probes: vec![Probe {
+                target: "api.example:443".into(),
+                ok: true,
+                via: Some("eth0".into()),
+                ..Default::default()
+            }],
+            dns_missing: vec!["zone corp.example".into()],
+            ..Default::default()
+        });
+        // 1 failed LAN probe + 1 captive portal + 1 DNS fail + 1 bypassed VPN probe + 1 missing DNS
+        assert_eq!(checks_failed_count(&s), 5);
+        // Setting both dns_error and no_device increments by 2 (one per card row).
+        let ch = s.profiles[0].checks.as_mut().unwrap();
+        ch.dns_error = Some("polkit denied".into());
+        ch.no_device = Some("tun0".into());
+        assert_eq!(checks_failed_count(&s), 7);
+    }
+
+    #[test]
+    fn hints_for_tab_match_active_shortcuts() {
+        let mut s = snap(vec![profile("work", Phase::Failed)]);
+        s.network.online = true;
+        s.network.wifi.device = Some("wlan0".into());
+
+        let wifi = hints_for_tab(&s, "wifi");
+        assert!(wifi.contains(&("Enter", "reconnect")));
+        assert!(wifi.contains(&("arrows", "move")));
+        assert!(!wifi.iter().any(|(k, _)| *k == "Tab"));
+        assert!(!wifi.iter().any(|(k, _)| *k == "w"));
+
+        let map = hints_for_tab(&s, "map");
+        assert!(map.contains(&("Enter", "reconnect")));
+        assert!(map.contains(&("w", "wi-fi")));
+        assert!(map.contains(&("k", "check")));
+
+        // When held, Enter is absent and `r` reconnect is shown on every tab.
+        s.profiles[0].phase = Phase::Held;
+        let checks = hints_for_tab(&s, "checks");
+        assert!(!checks.iter().any(|(k, _)| *k == "Enter"));
+        assert!(checks.contains(&("r", "reconnect")));
+        assert!(checks.contains(&("w", "wi-fi")));
     }
 }

@@ -278,6 +278,43 @@ fn tm(t: f64) -> libc::tm {
     out
 }
 
+/// Local day heading for history grouping: `TODAY`, `YESTERDAY`, `{n} DAYS AGO`,
+/// or `UPCOMING`, matching [`when`]'s local timezone rules instead of UTC.
+pub fn day_heading(t: f64, now: f64) -> String {
+    day_heading_from_days(local_civil_day(t), local_civil_day(now))
+}
+
+fn day_heading_from_days(day: i64, today: i64) -> String {
+    match today - day {
+        0 => "TODAY".to_string(),
+        1 => "YESTERDAY".to_string(),
+        n if n > 1 => format!("{n} DAYS AGO"),
+        _ => "UPCOMING".to_string(),
+    }
+}
+
+/// Days since the Unix epoch for a proleptic Gregorian calendar date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Local calendar day number that increments by exactly 1 across midnights,
+/// DST transitions, and year boundaries.
+fn local_civil_day(t: f64) -> i64 {
+    let tm = tm(t);
+    days_from_civil(
+        tm.tm_year as i64 + 1900,
+        tm.tm_mon as i64 + 1,
+        tm.tm_mday as i64,
+    )
+}
+
 /// Hour, minute and a day number that grows by one each local day.
 fn local(t: f64) -> (i32, i32, i64) {
     let tm = tm(t);
@@ -385,5 +422,27 @@ mod tests {
     #[test]
     fn escapes_markup() {
         assert_eq!(escape("a & <b>"), "a &amp; &lt;b&gt;");
+    }
+
+    #[test]
+    fn day_headings_follow_local_day_and_year_boundaries() {
+        // Year rollover: Dec 31 -> Jan 1 is exactly 1 day apart.
+        let dec31 = days_from_civil(2026, 12, 31);
+        let jan1 = days_from_civil(2027, 1, 1);
+        assert_eq!(day_heading_from_days(jan1, jan1), "TODAY");
+        assert_eq!(day_heading_from_days(dec31, jan1), "YESTERDAY");
+        assert_eq!(day_heading_from_days(dec31 - 1, jan1), "2 DAYS AGO");
+        assert_eq!(day_heading_from_days(jan1 + 1, jan1), "UPCOMING");
+
+        // Local evening vs next local morning stays consistent with `when()`.
+        let now = 1_767_024_000.0;
+        let t = tm(now);
+        let secs_into_day = (t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec) as f64;
+        let midnight = now - secs_into_day;
+        let evening_prev = midnight - 3600.0;
+        let morning_today = midnight + 1800.0;
+        assert_eq!(day_heading(evening_prev, morning_today), "YESTERDAY");
+        assert!(when(evening_prev, morning_today).starts_with("yesterday "));
+        assert_eq!(day_heading(morning_today, midnight + 7200.0), "TODAY");
     }
 }
