@@ -9,6 +9,7 @@ pub mod config;
 pub mod doctor;
 pub mod management;
 pub mod model;
+pub mod network;
 pub mod openvpn;
 pub mod paths;
 pub mod protocol;

@@ -8,10 +8,11 @@ use crate::protocol::BarLine;
 use crate::text::{escape, span};
 
 /// The lamp's state and the word beside its glyph, most urgent first: a
-/// request waiting on you, a sign-in, something red, openvpn3 broken, a
-/// stale tunnel, one on its way up, a held one its checks find fault with, a
-/// openvpn3 that has not answered yet, a config that cannot be used, a held one that works, one nothing proves,
-/// nothing.
+/// request waiting on you, a sign-in, something red (`failed`, `dropped`),
+/// a captive portal, link down, openvpn3 broken, a stale tunnel, one on its
+/// way up, a held one its checks find fault with, a failed LAN probe,
+/// openvpn3 not yet answered, a broken config, a held one that works, one
+/// nothing proves, a degraded Ethernet speed, online Wi-Fi/LAN, off.
 pub fn lamp(s: &Snapshot) -> (&'static str, &'static str) {
     let any = |ph: Phase| s.profiles.iter().any(|p| p.phase == ph);
     let held: Vec<Health> = s
@@ -28,6 +29,10 @@ pub fn lamp(s: &Snapshot) -> (&'static str, &'static str) {
         ("failed", "failed")
     } else if any(Phase::Dropped) {
         ("dropped", "dropped")
+    } else if s.network.is_captive() {
+        ("portal", "portal")
+    } else if s.network.seen_online && !s.network.online && held.is_empty() {
+        ("down", "down")
     } else if s.doctor.broken() && held.is_empty() {
         ("broken", "rebuild")
     } else if any(Phase::Stale) {
@@ -36,6 +41,8 @@ pub fn lamp(s: &Snapshot) -> (&'static str, &'static str) {
         ("connecting", "\u{2026}")
     } else if let Some(h) = held.iter().find(|h| h.degraded()) {
         ("degraded", h.word())
+    } else if s.network.has_lan_failure() {
+        ("degraded", "lan")
     } else if s.unknown {
         ("offline", "")
     } else if s.config_error.is_some() {
@@ -48,8 +55,43 @@ pub fn lamp(s: &Snapshot) -> (&'static str, &'static str) {
             .any(|o| o.status.kind() == crate::openvpn::Kind::Connected)
     {
         ("unchecked", "")
+    } else if s.network.degraded_link().is_some() {
+        ("degraded", "link")
+    } else if s.network.online {
+        match s.network.default_link().map(|l| l.kind) {
+            Some(crate::network::LinkKind::Wifi) => ("wifi-ok", ""),
+            Some(crate::network::LinkKind::Ethernet) => ("lan-ok", ""),
+            _ => ("off", ""),
+        }
     } else {
         ("off", "")
+    }
+}
+
+/// Optional carrier aspect hint for Gantry's native tablet instrument.
+pub fn aspect(s: &Snapshot) -> &'static str {
+    let default_kind = s.network.default_link().map(|l| l.kind);
+    if s.lamp == "portal" {
+        "portal"
+    } else if s.lamp == "down" {
+        "down"
+    } else if up(s) {
+        match default_kind {
+            Some(crate::network::LinkKind::Wifi) => "vpn-wifi",
+            _ => "vpn-eth",
+        }
+    } else if s.lamp == "wifi-ok" {
+        "wifi"
+    } else if s.lamp == "lan-ok" {
+        "eth"
+    } else if s.lamp == "degraded" && s.network.online {
+        match default_kind {
+            Some(crate::network::LinkKind::Wifi) => "wifi",
+            Some(crate::network::LinkKind::Ethernet) => "eth",
+            _ => "off",
+        }
+    } else {
+        "off"
     }
 }
 
@@ -84,11 +126,24 @@ pub fn line(s: &Snapshot, cfg: &Config) -> BarLine {
     if matches!(lamp, "asking" | "signin" | "connecting") {
         class.push("pulse".into());
     }
+    let percentage = s
+        .network
+        .wifi
+        .active_rssi
+        .filter(|_| {
+            matches!(
+                s.network.default_link().map(|l| l.kind),
+                Some(crate::network::LinkKind::Wifi)
+            )
+        })
+        .map(|r| crate::network::rssi_to_pct(r) as f64);
     BarLine {
         text: escape(&text),
         class,
         alt: lamp.to_string(),
         tooltip: escape(&tooltip(s)),
+        percentage,
+        aspect: Some(aspect(s).to_string()),
     }
 }
 
@@ -175,8 +230,57 @@ pub fn tooltip(s: &Snapshot) -> String {
     if let Some(e) = &s.config_error {
         lines.push(format!("config: {e}"));
     }
+    if let Some(link) = s.network.default_link() {
+        let mut parts = vec![];
+        if let Some(spd) = link.speed_label() {
+            parts.push(spd);
+        }
+        if let Some(ip) = link.primary_addr() {
+            parts.push(ip.to_string());
+        }
+        if let Some(gw) = &s.network.default_gateway {
+            parts.push(format!("gw {gw}"));
+        }
+        if link.degraded_speed
+            && let Some(max) = link.max_speed_mbps
+        {
+            parts.push(format!("below {max} Mb/s max"));
+        }
+        if parts.is_empty() {
+            lines.push(format!("{}: {}", link.name, link.oper.as_str()));
+        } else {
+            lines.push(format!("{}: {}", link.name, parts.join(" \u{b7} ")));
+        }
+    } else if s.network.seen_online && !s.network.online {
+        lines.push("network: no default route".into());
+    }
+    if let Some(ssid) = &s.network.wifi.active_ssid {
+        let mut w = format!("wi-fi: {ssid}");
+        if let Some(b) = &s.network.wifi.active_band
+            && !b.is_empty()
+        {
+            w.push_str(&format!(" ({b})"));
+        }
+        if let Some(r) = s.network.wifi.active_rssi {
+            w.push_str(&format!(" {r} dBm"));
+        }
+        lines.push(w);
+    }
+    if let Some(lan) = &s.network.lan {
+        if let crate::network::PortalState::Captive { portal_host } = &lan.portal {
+            lines.push(format!("captive portal: {portal_host}"));
+        }
+        if !lan.probes.is_empty() {
+            let ok = lan.probes.len() - lan.failed();
+            lines.push(format!(
+                "lan: {ok}/{} probes ok {}",
+                lan.probes.len(),
+                crate::text::ago(s.now - lan.at)
+            ));
+        }
+    }
     if s.profiles.is_empty() && s.others.is_empty() {
-        lines.push("No profiles yet: add one to ~/.config/tablet/config.toml".into());
+        lines.push("No VPN profiles yet: add one to ~/.config/tablet/config.toml".into());
     }
     lines.push("Click opens the drawer, middle-click checks".into());
     lines.join("\n")
@@ -193,6 +297,8 @@ pub fn offline(cfg: &Config) -> BarLine {
         class: vec!["offline".into()],
         alt: "offline".into(),
         tooltip: "The Tablet daemon is not running, so nothing here is known.\n`tablet doctor` says why; `tablet restart` starts it.".into(),
+        percentage: None,
+        aspect: Some("off".into()),
     }
 }
 
@@ -339,5 +445,57 @@ mod tests {
         s.doctor.missing.push(("a".into(), "b".into()));
         assert_eq!(lamp(&s).0, "held");
         assert_eq!(lamp(&snap(Phase::Off)).0, "off");
+
+        // Link down beats off; lan-ok shows when online; portal beats lan-ok but not failed/dropped;
+        // held beats degraded Ethernet link speed.
+        let mut s = snap(Phase::Off);
+        s.network.seen_online = true;
+        s.network.online = false;
+        assert_eq!(lamp(&s), ("down", "down"));
+        s.network.online = true;
+        s.network.links.push(crate::network::LinkView {
+            name: "eno1".into(),
+            kind: crate::network::LinkKind::Ethernet,
+            carrier: true,
+            ..Default::default()
+        });
+        s.network.default_device = Some("eno1".into());
+        assert_eq!(lamp(&s), ("lan-ok", ""));
+        s.network.lan = Some(crate::network::LanCheck {
+            portal: crate::network::PortalState::Captive {
+                portal_host: "portal.example".into(),
+            },
+            ..Default::default()
+        });
+        assert_eq!(lamp(&s), ("portal", "portal"));
+        s.profiles[0].phase = Phase::Dropped;
+        assert_eq!(lamp(&s), ("dropped", "dropped"));
+        let mut h = snap(Phase::Held);
+        h.profiles[0].health = Health::Good;
+        h.network.online = true;
+        h.network.links.push(crate::network::LinkView {
+            name: "eno1".into(),
+            kind: crate::network::LinkKind::Ethernet,
+            carrier: true,
+            degraded_speed: true,
+            ..Default::default()
+        });
+        assert_eq!(lamp(&h), ("held", ""));
+
+        let mut d = snap(Phase::Off);
+        d.network.online = true;
+        d.network.links.push(crate::network::LinkView {
+            name: "eno1".into(),
+            kind: crate::network::LinkKind::Ethernet,
+            carrier: true,
+            degraded_speed: true,
+            ..Default::default()
+        });
+        d.network.default_device = Some("eno1".into());
+        let (l, w) = lamp(&d);
+        d.lamp = l.into();
+        d.word = w.into();
+        assert_eq!(d.lamp, "degraded");
+        assert_eq!(aspect(&d), "eth");
     }
 }

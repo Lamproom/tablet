@@ -186,17 +186,45 @@ pub fn ordered(s: &Snapshot) -> Vec<&ProfileView> {
     v
 }
 
-/// Under the drawer's name: which profile the lamp is about.
+/// Under the drawer's name: which profile or primary link the lamp is about.
 pub fn subtitle(s: &Snapshot) -> String {
+    let link_note = s.network.default_link().map(|l| {
+        if let Some(ssid) = s
+            .network
+            .wifi
+            .active_ssid
+            .as_deref()
+            .filter(|_| l.kind == crate::network::LinkKind::Wifi)
+        {
+            format!("{} ({ssid})", l.name)
+        } else if let Some(spd) = l.speed_label() {
+            format!("{} {spd}", l.name)
+        } else {
+            l.name.clone()
+        }
+    });
     match subject(s) {
         Some(p) if s.profiles.len() > 1 => {
             let up = s.profiles.iter().filter(|p| p.phase == Phase::Held).count();
             format!("{} \u{b7} {up} of {} held", p.name, s.profiles.len())
         }
-        Some(p) => p.name.clone(),
+        Some(p) if p.phase == Phase::Off => {
+            if let Some(ln) = link_note {
+                ln
+            } else {
+                p.name.clone()
+            }
+        }
+        Some(p) => {
+            if let Some(ln) = link_note {
+                format!("{} \u{b7} {ln}", p.name)
+            } else {
+                p.name.clone()
+            }
+        }
         None if s.others.len() == 1 => "1 session without a profile".into(),
         None if !s.others.is_empty() => format!("{} sessions without a profile", s.others.len()),
-        None => "no profiles yet".into(),
+        None => link_note.unwrap_or_else(|| "no profiles yet".into()),
     }
 }
 
@@ -205,11 +233,17 @@ pub fn chip(s: &Snapshot) -> String {
     match s.lamp.as_str() {
         "connecting" => "connecting".into(),
         "broken" => "openvpn3 broken".into(),
+        "portal" => "captive portal".into(),
+        "down" => "link down".into(),
+        "lan-ok" => "lan ok".into(),
+        "wifi-ok" => "wifi ok".into(),
         "degraded" => match s.word.as_str() {
             "dns" => "dns missing".into(),
             "probes" => "probes failing".into(),
             "route" => "not through it".into(),
             "config" => "config broken".into(),
+            "lan" => "lan failing".into(),
+            "link" => "link slow".into(),
             w => w.to_string(),
         },
         "unchecked" => "not proven".into(),
@@ -232,10 +266,13 @@ pub fn hints(s: &Snapshot) -> Vec<(&'static str, &'static str)> {
     if reconnect_key(s).is_some() && !enter_does {
         keys.push(("r", "reconnect"));
     }
-    if s.profiles.iter().any(|p| p.phase.up()) {
+    if s.profiles.iter().any(|p| p.phase.up()) || s.network.online {
         keys.push(("k", "check"));
     }
-    keys.push(("1-4", "tabs"));
+    if s.network.wifi.device.is_some() {
+        keys.push(("w", "wi-fi"));
+    }
+    keys.push(("1-6", "tabs"));
     keys.push(("Esc", "close"));
     keys
 }
@@ -288,6 +325,13 @@ pub fn primary(s: &Snapshot) -> Option<Action> {
                 id: a.id,
                 connect: true,
             },
+        });
+    }
+    if s.network.is_captive() && s.network.portal_page {
+        return Some(Action {
+            label: "Open portal sign-in".into(),
+            short: "portal",
+            request: Request::OpenPortal,
         });
     }
     profile_action(subject(s)?)

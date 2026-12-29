@@ -199,6 +199,8 @@ pub struct Snapshot {
     /// have one.
     pub unknown: bool,
     pub config_error: Option<String>,
+    /// Unified link, route, resolver, Wi-Fi, and LAN check state.
+    pub network: crate::network::NetworkSnapshot,
 }
 
 impl Snapshot {

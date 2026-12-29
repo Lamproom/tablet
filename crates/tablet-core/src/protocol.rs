@@ -116,9 +116,99 @@ pub enum Request {
     Doctor,
     /// Runs `doctor.repair`.
     Repair,
+    /// Turns the Wi-Fi radio on or off.
+    WifiPower {
+        enabled: bool,
+    },
+    /// Triggers a Wi-Fi scan and returns the refreshed snapshot.
+    WifiScan,
+    /// Connects to a Wi-Fi network. Passphrase is held in memory for the D-Bus
+    /// handshake and never logged or persisted by Tablet.
+    WifiConnect {
+        ssid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<SecretString>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        security: Option<String>,
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default = "default_true")]
+        auto_connect: bool,
+    },
+    /// Disconnects the active Wi-Fi network.
+    WifiDisconnect,
+    /// Forgets a saved Wi-Fi network.
+    WifiForget {
+        ssid: String,
+    },
+    /// Toggles auto-connect on a saved Wi-Fi network.
+    WifiAutoConnect {
+        ssid: String,
+        enabled: bool,
+    },
+    /// Renews DHCP on a managed link via systemd-networkd.
+    LinkRenew {
+        device: String,
+    },
+    /// Reconfigures a managed link via systemd-networkd.
+    LinkReconfigure {
+        device: String,
+    },
+    /// Opens the active captive portal login URL kept inside the daemon.
+    OpenPortal,
+    /// Runs LAN reachability, DNS, and captive-portal checks now.
+    CheckNetwork,
+    /// Runs the 6-stage `tablet why <target>` trace.
+    Why {
+        target: String,
+    },
+    /// Fetches the public egress IP on demand (non-VPN default route).
+    RevealEgress,
     /// Stops the daemon and the drawer, for `tablet restart` and for
     /// replacing a daemon whose binary was upgraded.
     Quit,
+}
+
+/// A passphrase wrapper that redacts `Debug` output and zeroes its buffer on
+/// drop. (Copies made inside JSON serialization or D-Bus wire buffers are outside
+/// this wrapper's lifetime.)
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        // SAFETY: overwriting UTF-8 bytes with 0 leaves valid UTF-8.
+        unsafe {
+            for b in self.0.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// What tells a program which desktop it is on. Nothing else of a client's
@@ -174,6 +264,12 @@ pub struct Reply {
     /// it is running old code and should be restarted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// Diagnostic trace returned by `Request::Why`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<Box<crate::route::TraceReport>>,
+    /// Public egress IP returned on demand by `Request::RevealEgress`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_ip: Option<String>,
 }
 
 impl Reply {
@@ -234,6 +330,13 @@ pub struct BarLine {
     pub class: Vec<String>,
     pub alt: String,
     pub tooltip: String,
+    /// Optional Wi-Fi signal strength (0..=100) for Gantry's signal gauge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percentage: Option<f64>,
+    /// Optional carrier hint (`eth`, `wifi`, `vpn-eth`, `vpn-wifi`, `portal`,
+    /// `down`, `off`) for Gantry's native Cairo tablet instrument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect: Option<String>,
 }
 
 /// Sends one request and reads one reply, waiting at most `timeout`.
@@ -253,6 +356,11 @@ pub fn request(req: &Request) -> Result<Reply> {
         | Request::Ack { .. }
         | Request::Answer { .. }
         | Request::Doctor => 90,
+        Request::WifiScan
+        | Request::WifiConnect { .. }
+        | Request::CheckNetwork
+        | Request::Why { .. }
+        | Request::RevealEgress => 30,
         _ => 5,
     };
     request_for(req, Duration::from_secs(patience))

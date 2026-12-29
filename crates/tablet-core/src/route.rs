@@ -3,6 +3,50 @@
 
 use crate::config::Config;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+pub struct TraceStage {
+    pub stage: String,
+    pub ok: Option<bool>,
+    pub detail: String,
+}
+
+/// Multi-stage diagnostic trace returned by `tablet why <target> [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+pub struct TraceReport {
+    pub target: String,
+    pub host: String,
+    pub exit_code: i32,
+    pub summary: String,
+    pub stages: Vec<TraceStage>,
+    pub profile: Option<String>,
+    pub zone: Option<String>,
+    pub outside_note: Option<String>,
+    pub resolver_link: Option<String>,
+    pub resolver_servers: Vec<String>,
+    pub resolved_ips: Vec<String>,
+    pub route_device: Option<String>,
+    pub route_gateway: Option<String>,
+    pub probe_ms: Option<u64>,
+    pub probe_ok: Option<bool>,
+    pub portal: bool,
+}
+
+/// Format a [`TraceReport`] for human and agent terminal output.
+pub fn format_trace_text(r: &TraceReport) -> String {
+    let mut lines = vec![r.summary.clone()];
+    for s in &r.stages {
+        let mark = match s.ok {
+            Some(true) => "ok  ",
+            Some(false) => "fail",
+            None => "info",
+        };
+        lines.push(format!("  {mark}  {:<8}{}", s.stage, s.detail));
+    }
+    lines.join("\n")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Route {
     /// The name is under a zone of these profiles (one, unless several

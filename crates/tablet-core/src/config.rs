@@ -13,8 +13,53 @@ pub struct Config {
     pub doctor: DoctorConfig,
     pub drawer: DrawerConfig,
     pub theme: ThemeConfig,
+    pub network: NetworkConfig,
     #[serde(rename = "profile")]
     pub profiles: Vec<Profile>,
+}
+
+/// `[network]`: physical links, Wi-Fi backend selection, LAN/portal checks,
+/// optional egress check, and desktop notifications.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// Link/Wi-Fi backend: `auto`, `networkd`, `networkmanager`, or `netlink`.
+    pub backend: String,
+    /// LAN hosts (`host:port`, default 443) checked on the local link.
+    pub lan_probes: Vec<String>,
+    /// Optional HTTP endpoint expected to return 204 when no captive portal is present.
+    pub portal_url: String,
+    /// Optional HTTPS/HTTP endpoint queried on-demand by `Reveal` for public egress IP.
+    pub egress_url: String,
+    /// Send desktop notifications (Telegraph / org.freedesktop.Notifications) on trouble transitions.
+    pub notify: bool,
+    /// Push live frames straight to Gantry's `lamps.sock` when available.
+    pub gantry_push: bool,
+    /// Named LAN peers (`nas.lan`, `build.lan`, etc.) used by `tablet why` and the Map view.
+    #[serde(rename = "peer")]
+    pub peers: Vec<LanPeer>,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        NetworkConfig {
+            backend: "auto".into(),
+            lan_probes: vec![],
+            portal_url: String::new(),
+            egress_url: String::new(),
+            notify: true,
+            gantry_push: true,
+            peers: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct LanPeer {
+    pub name: String,
+    pub host: String,
+    pub note: String,
 }
 
 /// One VPN you connect to: an `.ovpn` file and what should work once it is
@@ -27,6 +72,8 @@ pub struct Profile {
     /// The `.ovpn` file `openvpn3 session-start --config` is given. A
     /// session started from it by hand is recognized too.
     pub ovpn: String,
+    /// Optional WireGuard interface name (`wg0`) or config path instead of `ovpn`.
+    pub wg: String,
     /// What a click on the lamp connects. Without one, the first profile.
     pub default: bool,
     /// Resolvers the tunnel's link should use in systemd-resolved. Checked
@@ -39,6 +86,9 @@ pub struct Profile {
     /// Set `dns` and `zones` on the tunnel's link when openvpn3 did not.
     /// Needs the polkit rule in `packaging/polkit`.
     pub apply_dns: bool,
+    /// Optional `SetLinkDefaultRoute` override when `apply_dns = true`.
+    /// When omitted and `zones` are split (not `~.`), Tablet sets `false`.
+    pub default_route: Option<bool>,
     /// Hosts that must answer through the tunnel, `host:port` (port 443
     /// when left out). A TCP connect is tried; a refusal still counts as
     /// reachable.
@@ -221,6 +271,15 @@ impl Config {
         for p in &mut c.profiles {
             p.name = p.name.trim().to_string();
             p.ovpn = p.ovpn.trim().to_string();
+            p.wg = p.wg.trim().to_string();
+        }
+        c.network.backend = c.network.backend.trim().to_ascii_lowercase();
+        c.network.portal_url = c.network.portal_url.trim().to_string();
+        c.network.egress_url = c.network.egress_url.trim().to_string();
+        for peer in &mut c.network.peers {
+            peer.name = peer.name.trim().to_string();
+            peer.host = peer.host.trim().to_string();
+            peer.note = peer.note.trim().to_string();
         }
         c.validate()?;
         Ok(c)
@@ -229,6 +288,7 @@ impl Config {
     fn validate(&self) -> Result<(), String> {
         let mut seen = std::collections::BTreeSet::new();
         let mut files = std::collections::BTreeMap::new();
+        let mut wgs = std::collections::BTreeMap::new();
         for p in &self.profiles {
             let name = p.name.trim();
             if name.is_empty() {
@@ -240,13 +300,29 @@ impl Config {
             if !seen.insert(name.to_string()) {
                 return Err(format!("two profiles are called `{name}`"));
             }
-            if p.ovpn.trim().is_empty() {
-                return Err(format!("profile `{name}` has no ovpn file"));
+            let has_ovpn = !p.ovpn.trim().is_empty();
+            let has_wg = !p.wg.trim().is_empty();
+            if !has_ovpn && !has_wg {
+                return Err(format!("profile `{name}` has no ovpn file or wg interface"));
+            }
+            if has_ovpn && has_wg {
+                return Err(format!("profile `{name}` cannot set both ovpn and wg"));
             }
             // The first would claim every session of the second.
-            if let Some(other) = files.insert(p.ovpn_path(), name.to_string()) {
+            if has_ovpn && let Some(other) = files.insert(p.ovpn_path(), name.to_string()) {
                 return Err(format!(
                     "profiles `{other}` and `{name}` have the same ovpn file"
+                ));
+            }
+            if has_wg && p.wg.trim().starts_with('-') {
+                return Err(format!(
+                    "profile `{name}`: wg `{}` must not start with `-`",
+                    p.wg
+                ));
+            }
+            if has_wg && let Some(other) = wgs.insert(p.wg_device(), name.to_string()) {
+                return Err(format!(
+                    "profiles `{other}` and `{name}` have the same wg interface"
                 ));
             }
             for z in &p.zones {
@@ -294,6 +370,49 @@ impl Config {
         range("drawer.width", self.drawer.width, 240.0, 2000.0)?;
         range("drawer.max_height", self.drawer.max_height, 0.1, 1.0)?;
         range("drawer.gap", self.drawer.gap, 0.0, 500.0)?;
+        if !matches!(
+            self.network.backend.as_str(),
+            "auto" | "networkd" | "networkmanager" | "netlink"
+        ) {
+            return Err(format!(
+                "network.backend must be auto, networkd, networkmanager or netlink (got `{}`)",
+                self.network.backend
+            ));
+        }
+        for probe in &self.network.lan_probes {
+            crate::checks::parse_target(probe)
+                .map_err(|e| format!("network.lan_probes `{probe}`: {e}"))?;
+        }
+        if !self.network.portal_url.is_empty() && !self.network.portal_url.starts_with("http://") {
+            return Err("network.portal_url must start with http://".into());
+        }
+        if !self.network.egress_url.is_empty()
+            && !self.network.egress_url.starts_with("http://")
+            && !self.network.egress_url.starts_with("https://")
+        {
+            return Err("network.egress_url must start with http:// or https://".into());
+        }
+        let mut peer_names = std::collections::BTreeSet::new();
+        for peer in &self.network.peers {
+            if peer.name.is_empty() || !peer.name.is_ascii() {
+                return Err(format!(
+                    "network.peer name `{}` must be non-empty ASCII",
+                    peer.name
+                ));
+            }
+            if peer.host.is_empty() || !peer.host.is_ascii() {
+                return Err(format!(
+                    "network.peer `{}` host `{}` must be non-empty ASCII",
+                    peer.name, peer.host
+                ));
+            }
+            if !peer_names.insert(peer.name.to_ascii_lowercase()) {
+                return Err(format!(
+                    "two network.peer entries are called `{}`",
+                    peer.name
+                ));
+            }
+        }
         if self.profiles.iter().filter(|p| p.default).count() > 1 {
             return Err("more than one profile has default = true".into());
         }
@@ -346,6 +465,38 @@ impl Config {
 }
 
 impl Profile {
+    /// True when this profile uses WireGuard instead of OpenVPN.
+    pub fn is_wg(&self) -> bool {
+        !self.wg.trim().is_empty()
+    }
+
+    /// Derived WireGuard interface name (`wg0` from `wg0` or `~/wg0.conf`).
+    pub fn wg_device(&self) -> String {
+        let raw = self.wg.trim();
+        let path = std::path::Path::new(raw);
+        if raw.contains('/') || raw.ends_with(".conf") {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(raw)
+                .to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+
+    /// Desired `SetLinkDefaultRoute` value when `apply_dns` runs.
+    pub fn desired_default_route(&self) -> Option<bool> {
+        if self.default_route.is_some() {
+            return self.default_route;
+        }
+        let split = !self.zones.is_empty()
+            && !self
+                .zones
+                .iter()
+                .any(|z| crate::route::bare(z) == crate::route::ROOT);
+        split.then_some(false)
+    }
+
     /// The `.ovpn` path with `~` expanded.
     pub fn ovpn_path(&self) -> std::path::PathBuf {
         crate::paths::expand(&self.ovpn)
@@ -359,7 +510,14 @@ impl Profile {
         if c.is_empty() {
             return false;
         }
-        if c == self.name || c == self.ovpn.trim() {
+        if c == self.name {
+            return true;
+        }
+        if self.is_wg() {
+            let dev = self.wg_device();
+            return c == self.wg.trim() || c == format!("wg:{dev}") || c == dev;
+        }
+        if c == self.ovpn.trim() {
             return true;
         }
         let path = self.ovpn_path();
@@ -429,6 +587,13 @@ mod tests {
             "probes",
             "host",
             "note",
+            "backend",
+            "lan_probes",
+            "portal_url",
+            "egress_url",
+            "notify",
+            "gantry_push",
+            "wg",
         ]
         .iter()
         .map(|k| format!("{k} = "))
@@ -547,6 +712,8 @@ default = true
             Config::parse("[[profile]]\nname = \"a\"\novpn = \"x\"\ndns = [\"resolver\"]\n")
                 .is_err()
         );
+        assert!(Config::parse("[network]\nportal_url = \"https://example.com/204\"\n").is_err());
+        assert!(Config::parse("[network]\nportal_url = \"http://example.com/204\"\n").is_ok());
         assert!(
             Config::parse("[[profile]]\nname = \"a\"\novpn = \"x\"\nprobes = [\"host:http\"]\n")
                 .is_err()

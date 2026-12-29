@@ -14,6 +14,20 @@ use std::collections::BTreeMap;
 /// How many history entries the snapshot carries.
 pub const HISTORY_SHOWN: usize = 40;
 
+/// A desktop notification emitted on a meaningful state transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeEvent {
+    pub summary: String,
+    pub body: String,
+    /// `low`, `normal`, or `critical`.
+    pub urgency: &'static str,
+}
+
+/// How long a network outage or speed downgrade must persist before alerting.
+const NOTICE_SETTLE_SECS: f64 = 4.0;
+/// Minimum seconds between repeated notifications of the same kind.
+const NOTICE_COOLDOWN_SECS: f64 = 60.0;
+
 /// Something the daemon has to do after a refresh.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -30,6 +44,8 @@ pub enum Effect {
     Red(Vec<Red>),
     /// End this session: a start that was cancelled left it behind.
     End(String),
+    /// Send a desktop notification (Telegraph / org.freedesktop.Notifications).
+    Notify(NoticeEvent),
 }
 
 /// Requests that may wait at once.
@@ -148,6 +164,16 @@ pub struct Model {
     parked: BTreeMap<String, Red>,
     /// This machine has no way out, so silence is nobody's fault.
     offline: bool,
+    /// Unified link/route/resolver/Wi-Fi/LAN snapshot.
+    network: crate::network::NetworkSnapshot,
+    /// Pending history/notice events produced by `set_network`/`set_lan_check`.
+    pending_effects: Vec<Effect>,
+    /// Settling timestamps for flap-free link notifications.
+    link_down_since: Option<f64>,
+    link_down_notified: bool,
+    degraded_since: Option<(String, String, f64)>,
+    degraded_notified: bool,
+    last_notice: BTreeMap<String, f64>,
     bar_line: String,
     pub snap: Snapshot,
 }
@@ -179,6 +205,145 @@ impl Model {
     /// This machine has (or lost) its way out.
     pub fn set_offline(&mut self, offline: bool) {
         self.offline = offline;
+    }
+
+    fn queue_notice(&mut self, kind: impl Into<String>, notice: NoticeEvent, wall: f64) {
+        if !self.cfg.network.notify {
+            return;
+        }
+        let kind = kind.into();
+        if self
+            .last_notice
+            .get(&kind)
+            .is_some_and(|&t| wall - t < NOTICE_COOLDOWN_SECS)
+        {
+            return;
+        }
+        self.last_notice.insert(kind, wall);
+        self.pending_effects.push(Effect::Notify(notice));
+    }
+
+    /// Updates the unified network snapshot from netlink/resolved/wifi backends,
+    /// emitting history and flap-damped notifications on meaningful transitions.
+    pub fn set_network(&mut self, mut net: crate::network::NetworkSnapshot, wall: f64) {
+        let prev_seen = self.network.seen_online;
+        let prev_online = self.network.online;
+        let prev_dev = self.network.default_device.clone();
+        let prev_gw = self.network.default_gateway.clone();
+        let prev_ssid = self.network.wifi.active_ssid.clone();
+        let prev_degraded = self.network.degraded_link().map(|l| l.name.clone());
+        let prev_lan = self.network.lan.take();
+        let prev_portal_page = self.network.portal_page;
+        net.seen_online = prev_seen || net.online;
+        let ctx_changed = !net.online
+            || net.default_device != prev_dev
+            || net.default_gateway != prev_gw
+            || net.wifi.active_ssid != prev_ssid;
+        if ctx_changed {
+            net.lan = None;
+            net.portal_page = false;
+        } else if net.lan.is_none() {
+            net.lan = prev_lan;
+            net.portal_page = prev_portal_page;
+        }
+        let next_degraded = net.degraded_link().map(|l| l.name.clone());
+        if prev_seen && prev_online && !net.online {
+            let e = Entry {
+                at: wall,
+                profile: String::new(),
+                what: "link_down".into(),
+                detail: "no default route".into(),
+            };
+            self.history.push(e.clone());
+            self.pending_effects.push(Effect::History(e));
+            self.link_down_since = Some(wall);
+            self.link_down_notified = false;
+        } else if net.online {
+            self.link_down_since = None;
+            self.link_down_notified = false;
+            if prev_seen && !prev_online {
+                let dev = net.default_device.as_deref().unwrap_or("link");
+                let e = Entry {
+                    at: wall,
+                    profile: String::new(),
+                    what: "link_up".into(),
+                    detail: format!("{dev} is online"),
+                };
+                self.history.push(e.clone());
+                self.pending_effects.push(Effect::History(e));
+            }
+        }
+        if next_degraded != prev_degraded {
+            if let Some(name) = &next_degraded
+                && let Some(link) = net.links.iter().find(|l| &l.name == name)
+            {
+                let detail = format!(
+                    "{name} negotiated {} Mb/s (max {} Mb/s)",
+                    link.speed_mbps.unwrap_or(0),
+                    link.max_speed_mbps.unwrap_or(0)
+                );
+                let e = Entry {
+                    at: wall,
+                    profile: String::new(),
+                    what: "link_degraded".into(),
+                    detail: detail.clone(),
+                };
+                self.history.push(e.clone());
+                self.pending_effects.push(Effect::History(e));
+                self.degraded_since = Some((name.clone(), detail, wall));
+                self.degraded_notified = false;
+            } else {
+                self.degraded_since = None;
+                self.degraded_notified = false;
+            }
+        }
+        self.offline = !net.online && net.seen_online;
+        self.network = net;
+    }
+
+    /// Stores the latest LAN/portal check outcome and alerts on portal transitions.
+    pub fn set_lan_check(&mut self, check: crate::network::LanCheck, portal_page: bool, wall: f64) {
+        let was_captive = self.network.is_captive();
+        let now_captive = check.portal.is_captive();
+        if !was_captive
+            && now_captive
+            && let crate::network::PortalState::Captive { portal_host } = &check.portal
+        {
+            let detail = format!("captive portal detected ({portal_host})");
+            let e = Entry {
+                at: wall,
+                profile: String::new(),
+                what: "portal".into(),
+                detail: detail.clone(),
+            };
+            self.history.push(e.clone());
+            self.pending_effects.push(Effect::History(e));
+            let host = portal_host.clone();
+            self.queue_notice(
+                "portal",
+                NoticeEvent {
+                    summary: "Captive portal".into(),
+                    body: format!("{host} requires sign-in"),
+                    urgency: "normal",
+                },
+                wall,
+            );
+        } else if was_captive && !now_captive {
+            let e = Entry {
+                at: wall,
+                profile: String::new(),
+                what: "portal_cleared".into(),
+                detail: "network portal check passed".into(),
+            };
+            self.history.push(e.clone());
+            self.pending_effects.push(Effect::History(e));
+        }
+        self.network.portal_page = portal_page && now_captive;
+        self.network.lan = Some(check);
+    }
+
+    pub fn network(&self) -> &crate::network::NetworkSnapshot {
+        &self.network
     }
 
     /// Unix seconds minus the clock the model is given.
@@ -311,7 +476,10 @@ impl Model {
         self.read_at.insert(s.path.clone(), read);
         // Only of the session that counts: another one's counters (a refused
         // one that lingers) would read as the server talking.
-        if let Some(t) = s.profile.as_ref().and_then(|p| self.tracks.get_mut(p))
+        // WireGuard sends no periodic keepalives by default, so skip the
+        // OpenVPN silence heuristic for `wg:` sessions.
+        if !s.path.starts_with("wg:")
+            && let Some(t) = s.profile.as_ref().and_then(|p| self.tracks.get_mut(p))
             && t.path.as_deref() == Some(&s.path)
         {
             t.silence
@@ -360,13 +528,15 @@ impl Model {
     /// Time alone may change a profile's phase (grace, start, stopping,
     /// lingering, or stray timers), even when no session is listed.
     pub fn has_timers(&self) -> bool {
-        self.tracks.values().any(|t| {
-            t.start.is_some()
-                || t.stopping.is_some()
-                || t.strays.is_some()
-                || t.lingering.is_some()
-                || t.trying_since.is_some()
-        })
+        (self.link_down_since.is_some() && !self.link_down_notified)
+            || (self.degraded_since.is_some() && !self.degraded_notified)
+            || self.tracks.values().any(|t| {
+                t.start.is_some()
+                    || t.stopping.is_some()
+                    || t.strays.is_some()
+                    || t.lingering.is_some()
+                    || t.trying_since.is_some()
+            })
     }
 
     /// The session that counts: one that is connected, else the newest.
@@ -634,7 +804,23 @@ impl Model {
         a.accepted = self.phase(&a.profile) == Phase::Held;
         a.accepted_at = a.at;
         let id = a.id;
+        let notify = self.cfg.network.notify && !a.accepted;
+        let req_who = if a.requester.is_empty() {
+            "An agent".to_string()
+        } else {
+            a.requester.clone()
+        };
+        let req_prof = a.profile.clone();
+        let req_reason = a.reason.clone();
         self.asks.push(a);
+        // Agent requests wait on a human and time out, so never cooldown-suppress them.
+        if notify {
+            self.pending_effects.push(Effect::Notify(NoticeEvent {
+                summary: format!("{req_who} wants {req_prof}"),
+                body: req_reason,
+                urgency: "normal",
+            }));
+        }
         Ok(id)
     }
 
@@ -680,7 +866,46 @@ impl Model {
     /// Recomputes every profile's phase and the snapshot, and says what the
     /// daemon must do about it.
     pub fn refresh(&mut self, now: f64) -> Vec<Effect> {
-        let mut effects = vec![];
+        let mut effects = std::mem::take(&mut self.pending_effects);
+        let wall = now + self.offset;
+        if let Some(since) = self.link_down_since
+            && !self.link_down_notified
+            && wall - since >= NOTICE_SETTLE_SECS
+        {
+            self.link_down_notified = true;
+            if self.cfg.network.notify
+                && self
+                    .last_notice
+                    .get("link_down")
+                    .is_none_or(|&t| wall - t >= NOTICE_COOLDOWN_SECS)
+            {
+                self.last_notice.insert("link_down".into(), wall);
+                effects.push(Effect::Notify(NoticeEvent {
+                    summary: "Network down".into(),
+                    body: "No default route is active.".into(),
+                    urgency: "critical",
+                }));
+            }
+        }
+        if let Some((_, detail, since)) = self.degraded_since.clone()
+            && !self.degraded_notified
+            && wall - since >= NOTICE_SETTLE_SECS
+        {
+            self.degraded_notified = true;
+            if self.cfg.network.notify
+                && self
+                    .last_notice
+                    .get("link_degraded")
+                    .is_none_or(|&t| wall - t >= NOTICE_COOLDOWN_SECS)
+            {
+                self.last_notice.insert("link_degraded".into(), wall);
+                effects.push(Effect::Notify(NoticeEvent {
+                    summary: "Link speed degraded".into(),
+                    body: detail,
+                    urgency: "normal",
+                }));
+            }
+        }
         let profiles = self.cfg.profiles.clone();
         let mut views = vec![];
         let addresses = self.cfg.drawer.addresses;
@@ -816,6 +1041,30 @@ impl Model {
                     && !back
                     && let Some(e) = history_for(&p.name, t.phase, phase, reason.as_deref(), wall)
                 {
+                    if self.cfg.network.notify && matches!(phase, Phase::Dropped | Phase::Stale) {
+                        let kind = if phase == Phase::Dropped {
+                            "dropped"
+                        } else {
+                            "stale"
+                        };
+                        let key = format!("{kind}:{}", p.name);
+                        if self
+                            .last_notice
+                            .get(&key)
+                            .is_none_or(|&t| wall - t >= NOTICE_COOLDOWN_SECS)
+                        {
+                            self.last_notice.insert(key, wall);
+                            effects.push(Effect::Notify(NoticeEvent {
+                                summary: format!("{} {}", p.name, phase.label()),
+                                body: e.detail.clone(),
+                                urgency: if phase == Phase::Dropped {
+                                    "critical"
+                                } else {
+                                    "normal"
+                                },
+                            }));
+                        }
+                    }
                     effects.push(Effect::History(e.clone()));
                     self.history.push(e);
                 }
@@ -918,6 +1167,7 @@ impl Model {
             openvpn3: self.openvpn3,
             unknown: !self.known_at_all(),
             config_error: self.cfg_error.clone(),
+            network: self.network.clone(),
         };
         if self.history.len() > HISTORY_SHOWN * 4 {
             self.history.drain(..self.history.len() - HISTORY_SHOWN);
@@ -2690,5 +2940,129 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         m.refresh(0.0);
         assert_eq!(phase(&m), Phase::Off);
         assert_eq!(m.snap.others.len(), 1);
+    }
+
+    #[test]
+    fn network_notices_settle_and_cooldown() {
+        let net = |online: bool| crate::network::NetworkSnapshot {
+            online,
+            default_device: online.then(|| "eth0".into()),
+            ..Default::default()
+        };
+        let notices = |e: &[Effect]| -> Vec<String> {
+            e.iter()
+                .filter_map(|x| match x {
+                    Effect::Notify(n) => Some(n.summary.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.set_network(net(true), 0.0);
+        assert!(notices(&m.refresh(0.0)).is_empty());
+
+        // Brief flap under NOTICE_SETTLE_SECS emits no alert.
+        m.set_network(net(false), 1.0);
+        assert!(m.has_timers());
+        assert!(notices(&m.refresh(1.0)).is_empty());
+        assert!(notices(&m.refresh(3.5)).is_empty());
+        m.set_network(net(true), 4.0);
+        assert!(!m.has_timers());
+        assert!(notices(&m.refresh(4.0)).is_empty());
+
+        // Sustained outage emits once after settling.
+        m.set_network(net(false), 10.0);
+        assert!(m.has_timers());
+        assert!(notices(&m.refresh(13.0)).is_empty());
+        assert_eq!(notices(&m.refresh(14.0)), vec!["Network down"]);
+        assert!(!m.has_timers());
+        assert!(notices(&m.refresh(18.0)).is_empty());
+
+        // Second outage within NOTICE_COOLDOWN_SECS is suppressed.
+        m.set_network(net(true), 20.0);
+        assert!(notices(&m.refresh(20.0)).is_empty());
+        m.set_network(net(false), 30.0);
+        assert!(notices(&m.refresh(35.0)).is_empty());
+
+        // Outage after cooldown alerts again.
+        m.set_network(net(true), 40.0);
+        assert!(notices(&m.refresh(40.0)).is_empty());
+        m.set_network(net(false), 80.0);
+        assert_eq!(notices(&m.refresh(84.0)), vec!["Network down"]);
+    }
+
+    #[test]
+    fn dropped_cooldown_is_per_profile_and_asks_always_notify() {
+        let two = Config::parse(
+            r#"
+[[profile]]
+name = "alpha"
+ovpn = "/home/user/alpha.ovpn"
+default = true
+
+[[profile]]
+name = "beta"
+ovpn = "/home/user/beta.ovpn"
+"#,
+        )
+        .unwrap();
+        let notices = |e: &[Effect]| -> Vec<String> {
+            e.iter()
+                .filter_map(|x| match x {
+                    Effect::Notify(n) => Some(n.summary.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut m = Model::new(two, None, vec![], vec![]);
+        let mut a = session("/s/a", minor::CONN_CONNECTED, 0.0);
+        a.config_name = "/home/user/alpha.ovpn".into();
+        a.profile = Some("alpha".into());
+        let mut b = session("/s/b", minor::CONN_CONNECTED, 0.0);
+        b.config_name = "/home/user/beta.ovpn".into();
+        b.profile = Some("beta".into());
+        sessions(&mut m, vec![a, b], 0.0);
+        m.refresh(0.0);
+
+        // Both profiles dropping within 60s both emit critical notices.
+        sessions(&mut m, vec![], 10.0);
+        let n = notices(&m.refresh(10.0));
+        assert!(n.contains(&"alpha dropped".to_string()), "{n:?}");
+        assert!(n.contains(&"beta dropped".to_string()), "{n:?}");
+
+        // Back-to-back agent requests within 60s both notify.
+        m.ask(Ask {
+            profile: "alpha".into(),
+            requester: "tool-a".into(),
+            at: 12.0,
+            ..Default::default()
+        })
+        .unwrap();
+        m.ask(Ask {
+            profile: "beta".into(),
+            requester: "tool-b".into(),
+            at: 13.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let n = notices(&m.refresh(13.0));
+        assert_eq!(n, vec!["tool-a wants alpha", "tool-b wants beta"]);
+    }
+
+    #[test]
+    fn wireguard_session_ignores_openvpn_silence_rule() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.set_offline(false);
+        let mut s = session("wg:wg0", minor::CONN_CONNECTED, 0.0);
+        s.config_name = "wg:wg0".into();
+        s.device = "wg0".into();
+        s.stats.insert("BYTES_OUT".into(), 1);
+        sessions(&mut m, vec![s.clone()], 0.0);
+        m.refresh(0.0);
+        s.stats.insert("BYTES_OUT".into(), 900);
+        read(&mut m, s, 10.0);
+        m.refresh(150.0);
+        assert_eq!(phase(&m), Phase::Held);
+        assert_eq!(m.snap.profile("work").unwrap().silent_for, None);
     }
 }
