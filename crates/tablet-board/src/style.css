@@ -71,3 +71,38 @@ window.drawer.scale-large .reason { font-size: 15px; }
 window.drawer.scale-large .t-label { font-size: 13px; }
 window.drawer.scale-large .big { font-size: 25px; }
 window.drawer.scale-large .peak { font-size: 12.5px; }
+
+/* ---- unified network widgets ---- */
+.card.go { border-color: alpha(@ba_go, 0.42); }
+.card.burn { border-color: alpha(@ba_burn, 0.52); background: mix(@ba_tile, @ba_burn, 0.08); }
+.card.idle-card { border-color: alpha(@ba_border, 0.65); background: mix(@ba_tile, @ba_well, 0.35); }
+.t-label.phase.burn { color: @ba_burn; }
+.net-row {
+  background: alpha(@ba_well, 0.55);
+  border: 1px solid alpha(@ba_border, 0.55);
+  border-radius: 8px;
+  padding: 6px 9px;
+}
+.net-row.selected {
+  border-color: @ba_accent;
+  background: mix(@ba_tile, @ba_accent, 0.09);
+}
+.net-row.portal {
+  border-color: alpha(@ba_burn, 0.55);
+  background: mix(@ba_tile, @ba_burn, 0.08);
+}
+.egress-strip {
+  background: alpha(@ba_caution, 0.07);
+  border: 1px solid alpha(@ba_caution, 0.28);
+  border-radius: 8px;
+  padding: 6px 9px;
+  font-size: 11px;
+  color: @ba_fg;
+}
+.map-well {
+  background: @ba_well;
+  border: 1px solid alpha(@ba_border, 0.70);
+  border-radius: 10px;
+  padding: 6px;
+}
+.badge.burn { color: @ba_burn; border-color: alpha(@ba_burn, 0.52); }

@@ -40,6 +40,10 @@ pub enum Msg {
     Error(String),
     /// A command said what it did.
     Said(String),
+    /// On-demand public egress IP returned by `Reveal`.
+    Egress(String),
+    /// On-demand egress lookup failed; clears `egress_pending`.
+    EgressFailed(String),
 }
 
 const DOT: &str = "\u{25cf}";
@@ -150,18 +154,29 @@ const ASK_TEXT_MAX: i32 = 96;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
     Now,
+    Wifi,
+    Map,
     Checks,
     Doctor,
     History,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Now, Tab::Checks, Tab::Doctor, Tab::History];
+    const ALL: [Tab; 6] = [
+        Tab::Now,
+        Tab::Wifi,
+        Tab::Map,
+        Tab::Checks,
+        Tab::Doctor,
+        Tab::History,
+    ];
 
     /// As `tablet toggle --tab` spells it.
     fn named(name: &str) -> Option<Tab> {
         match name {
             "now" => Some(Tab::Now),
+            "wifi" => Some(Tab::Wifi),
+            "map" => Some(Tab::Map),
             "checks" => Some(Tab::Checks),
             "doctor" => Some(Tab::Doctor),
             "history" => Some(Tab::History),
@@ -172,6 +187,8 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Tab::Now => "Now",
+            Tab::Wifi => "Wi-Fi",
+            Tab::Map => "Map",
             Tab::Checks => "Checks",
             Tab::Doctor => "Doctor",
             Tab::History => "History",
@@ -320,9 +337,10 @@ fn phase_class(p: Phase) -> &'static str {
 fn lamp_status(lamp: &str) -> (Status, bool) {
     match lamp {
         "held" => (Status::Frost, false),
+        "lan-ok" | "wifi-ok" => (Status::Go, false),
         "unchecked" => (Status::Idle, true),
-        "degraded" | "connecting" | "signin" | "asking" => (Status::Caution, false),
-        "stale" | "failed" | "dropped" | "broken" => (Status::Stop, false),
+        "degraded" | "connecting" | "signin" | "asking" | "portal" => (Status::Caution, false),
+        "stale" | "failed" | "dropped" | "broken" | "down" => (Status::Stop, false),
         _ => (Status::Idle, false),
     }
 }
@@ -438,11 +456,23 @@ pub struct Board {
     /// The buttons there are.
     drawn: RefCell<HashSet<String>>,
     ask: gtk::Box,
+    built_ask: RefCell<String>,
+    ask_tickers: RefCell<Vec<Ticker>>,
     tabs: Tabs<Tab>,
     content: gtk::Box,
     tickers: RefCell<Vec<Ticker>>,
     graphs: Graphs,
     areas: RefCell<Vec<gtk::DrawingArea>>,
+    wifi_filter: RefCell<String>,
+    wifi_selected: RefCell<Option<String>>,
+    wifi_hidden_open: Cell<bool>,
+    wifi_list: RefCell<Option<gtk::Box>>,
+    wifi_radio: RefCell<Option<gtk::Button>>,
+    wifi_filter_entry: RefCell<Option<gtk::SearchEntry>>,
+    wifi_pw: RefCell<Option<gtk::PasswordEntry>>,
+    wifi_focus_form: Cell<bool>,
+    egress_ip: RefCell<Option<String>>,
+    egress_pending: Cell<bool>,
 }
 
 impl Board {
@@ -518,11 +548,23 @@ impl Board {
             since: RefCell::new(HashMap::new()),
             drawn: RefCell::new(HashSet::new()),
             ask,
+            built_ask: RefCell::new(String::new()),
+            ask_tickers: RefCell::new(vec![]),
             tabs,
             content,
             tickers: RefCell::new(vec![]),
             graphs: Rc::new(RefCell::new(HashMap::new())),
             areas: RefCell::new(vec![]),
+            wifi_filter: RefCell::new(String::new()),
+            wifi_selected: RefCell::new(None),
+            wifi_hidden_open: Cell::new(false),
+            wifi_list: RefCell::new(None),
+            wifi_radio: RefCell::new(None),
+            wifi_filter_entry: RefCell::new(None),
+            wifi_pw: RefCell::new(None),
+            wifi_focus_form: Cell::new(false),
+            egress_ip: RefCell::new(None),
+            egress_pending: Cell::new(false),
         });
         d.connect();
         d
@@ -557,6 +599,16 @@ impl Board {
                 d.unfocused.set(false);
                 d.again.borrow_mut().reset();
                 d.since.borrow_mut().clear();
+                // Clear revealed egress IP and transient Wi-Fi prompts on close.
+                d.egress_ip.borrow_mut().take();
+                d.egress_pending.set(false);
+                d.wifi_selected.borrow_mut().take();
+                d.wifi_hidden_open.set(false);
+                d.wifi_list.borrow_mut().take();
+                d.wifi_radio.borrow_mut().take();
+                d.wifi_filter_entry.borrow_mut().take();
+                d.wifi_pw.borrow_mut().take();
+                d.wifi_focus_form.set(false);
             }
         });
     }
@@ -576,7 +628,7 @@ impl Board {
                 let recovered = l.heard_now(tablet_core::now());
                 self.live.set(l);
                 if recovered {
-                    self.built.borrow_mut().clear();
+                    self.invalidate_all();
                 }
                 if self.drawer.is_open() {
                     self.render();
@@ -593,7 +645,7 @@ impl Board {
                 let recovered = l.heard_now(tablet_core::now());
                 self.live.set(l);
                 if recovered {
-                    self.built.borrow_mut().clear();
+                    self.invalidate_all();
                     if self.drawer.is_open() {
                         self.render();
                     }
@@ -607,7 +659,7 @@ impl Board {
                     PingOutcome::Stale => {}
                     PingOutcome::Alive { recovered } => {
                         if recovered {
-                            self.built.borrow_mut().clear();
+                            self.invalidate_all();
                             if self.drawer.is_open() {
                                 self.render();
                             }
@@ -615,7 +667,7 @@ impl Board {
                     }
                     PingOutcome::Lost { changed } => {
                         if changed {
-                            self.built.borrow_mut().clear();
+                            self.invalidate_all();
                             if self.drawer.is_open() {
                                 self.render();
                             }
@@ -657,14 +709,161 @@ impl Board {
                     );
                     *self.cfg.borrow_mut() = cfg;
                 }
-                self.built.borrow_mut().clear();
+                self.invalidate_all();
                 if self.drawer.is_open() {
                     self.render();
                 }
             }
             Msg::Error(e) => self.flash(&e, true),
             Msg::Said(m) => self.flash(&m, false),
+            Msg::Egress(ip) => {
+                if !self.drawer.is_open() || !self.egress_pending.get() {
+                    return;
+                }
+                self.egress_pending.set(false);
+                *self.egress_ip.borrow_mut() = Some(ip);
+                self.built.borrow_mut().clear();
+                self.render();
+            }
+            Msg::EgressFailed(e) => {
+                self.egress_pending.set(false);
+                if self.drawer.is_open() {
+                    self.flash(&e, true);
+                }
+            }
         }
+    }
+
+    pub(crate) fn tx(&self) -> &async_channel::Sender<Msg> {
+        &self.tx
+    }
+
+    pub(crate) fn wifi_filter(&self) -> String {
+        self.wifi_filter.borrow().clone()
+    }
+
+    pub(crate) fn set_wifi_filter_raw(&self, text: String) {
+        *self.wifi_filter.borrow_mut() = text;
+    }
+
+    pub(crate) fn wifi_selected(&self) -> Option<String> {
+        self.wifi_selected.borrow().clone()
+    }
+
+    fn invalidate_all(&self) {
+        self.built.borrow_mut().clear();
+        self.built_ask.borrow_mut().clear();
+    }
+
+    pub(crate) fn clear_wifi_selected_quiet(&self) {
+        self.wifi_selected.borrow_mut().take();
+    }
+
+    pub(crate) fn set_wifi_selected(self: &Rc<Self>, ssid: Option<String>) {
+        if ssid.is_some() {
+            self.wifi_hidden_open.set(false);
+        }
+        self.wifi_focus_form.set(ssid.is_some());
+        *self.wifi_selected.borrow_mut() = ssid;
+        self.built.borrow_mut().clear();
+        self.render();
+    }
+
+    pub(crate) fn wifi_hidden_open(&self) -> bool {
+        self.wifi_hidden_open.get()
+    }
+
+    pub(crate) fn toggle_hidden_wifi(self: &Rc<Self>) {
+        let open = !self.wifi_hidden_open.get();
+        if open {
+            self.wifi_selected.borrow_mut().take();
+        }
+        self.wifi_hidden_open.set(open);
+        self.wifi_focus_form.set(open);
+        self.built.borrow_mut().clear();
+        self.render();
+    }
+
+    pub(crate) fn take_wifi_focus_form(&self) -> bool {
+        self.wifi_focus_form.replace(false)
+    }
+
+    pub(crate) fn set_wifi_pw(&self, pw: Option<gtk::PasswordEntry>) {
+        *self.wifi_pw.borrow_mut() = pw;
+    }
+
+    pub(crate) fn open_wifi_tab(self: &Rc<Self>) {
+        self.set_tab(Tab::Wifi);
+    }
+
+    pub(crate) fn egress_ip(&self) -> Option<String> {
+        self.egress_ip.borrow().clone()
+    }
+
+    pub(crate) fn current_snap(&self) -> Option<Snapshot> {
+        self.snap.borrow().clone()
+    }
+
+    pub(crate) fn set_wifi_widgets(
+        &self,
+        list: gtk::Box,
+        radio: gtk::Button,
+        filter: gtk::SearchEntry,
+    ) {
+        *self.wifi_list.borrow_mut() = Some(list);
+        *self.wifi_radio.borrow_mut() = Some(radio);
+        *self.wifi_filter_entry.borrow_mut() = Some(filter);
+    }
+
+    fn wifi_form_active_in_ui(&self) -> bool {
+        let has_text = self
+            .wifi_pw
+            .borrow()
+            .as_ref()
+            .is_some_and(|pw| !pw.text().is_empty());
+        let focus_in_list = self.wifi_list.borrow().as_ref().is_some_and(|lb| {
+            gtk::prelude::GtkWindowExt::focus(self.drawer.window())
+                .is_some_and(|w| w.is_ancestor(lb) || &w == lb.upcast_ref::<gtk::Widget>())
+        });
+        has_text || focus_in_list
+    }
+
+    fn focus_in_filter(&self) -> bool {
+        self.wifi_filter_entry.borrow().as_ref().is_some_and(|fe| {
+            gtk::prelude::GtkWindowExt::focus(self.drawer.window())
+                .is_some_and(|w| w.is_ancestor(fe) || &w == fe.upcast_ref::<gtk::Widget>())
+        })
+    }
+
+    pub(crate) fn wifi_list_widget(&self) -> Option<gtk::Box> {
+        self.wifi_list.borrow().clone()
+    }
+
+    pub(crate) fn wifi_radio_widget(&self) -> Option<gtk::Button> {
+        self.wifi_radio.borrow().clone()
+    }
+
+    pub(crate) fn toggle_egress_reveal(self: &Rc<Self>) {
+        if self.egress_ip.borrow().is_some() || self.egress_pending.get() {
+            self.egress_ip.borrow_mut().take();
+            self.egress_pending.set(false);
+            self.built.borrow_mut().clear();
+            self.render();
+            return;
+        }
+        self.egress_pending.set(true);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let msg = match tablet_core::protocol::request(&Request::RevealEgress) {
+                Ok(r) => match (r.egress_ip, r.error) {
+                    (Some(ip), _) => Msg::Egress(ip),
+                    (None, Some(e)) => Msg::EgressFailed(e),
+                    _ => Msg::EgressFailed("no egress IP returned".into()),
+                },
+                Err(e) => Msg::EgressFailed(format!("{e:#}")),
+            };
+            let _ = tx.send_blocking(msg);
+        });
     }
 
     fn send(&self, req: Request) {
@@ -704,7 +903,7 @@ impl Board {
         let changed = l.lose(tablet_core::now());
         self.live.set(l);
         if changed {
-            self.built.borrow_mut().clear();
+            self.invalidate_all();
             if self.drawer.is_open() {
                 self.render();
             }
@@ -747,7 +946,7 @@ impl Board {
     }
 
     /// A key, after bar-anchor's keyboard took out chords and a held
-    /// letter's repeats. Esc closes, Tab, Shift+Tab and 1-4 switch tabs,
+    /// letter's repeats. Esc closes, Tab, Shift+Tab and 1-6 switch tabs,
     /// the arrows move among the buttons (Enter is then the focused one's),
     /// and the letters are Tablet's own.
     fn key(self: &Rc<Self>, p: Press) -> glib::Propagation {
@@ -770,6 +969,10 @@ impl Board {
                 self.set_tab(t);
             }
             return glib::Propagation::Stop;
+        }
+        // While typing in any entry, let GTK keep Return, BackSpace/Delete repeats, and arrows.
+        if p.in_entry {
+            return glib::Propagation::Proceed;
         }
         if matches!(
             p.key,
@@ -795,7 +998,10 @@ impl Board {
                 if on_button {
                     return glib::Propagation::Proceed;
                 }
+                let wifi_form = self.tab.get() == Tab::Wifi
+                    && (self.wifi_hidden_open.get() || self.wifi_selected.borrow().is_some());
                 if live
+                    && !wifi_form
                     && !self.unfocused.get()
                     && let Some(a) = view::primary(&s)
                     && self.settled(&primary_name(&a))
@@ -815,6 +1021,7 @@ impl Board {
             }
             gdk::Key::r if live => self.reconnect_key(&s),
             gdk::Key::k if live => self.check(None),
+            gdk::Key::w => self.set_tab(Tab::Wifi),
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
@@ -917,7 +1124,7 @@ impl Board {
                         .is_some_and(|s| s.lamp == "broken");
                     me.tab
                         .set(asked.unwrap_or(if broken { Tab::Doctor } else { Tab::Now }));
-                    me.built.borrow_mut().clear();
+                    me.invalidate_all();
                     // A minute with a hole in it is not a minute.
                     let now = tablet_core::now();
                     me.graphs.borrow_mut().retain(|_, t| now - t.at < 5.0);
@@ -977,7 +1184,12 @@ impl Board {
         }
         // The clocks stop with the daemon.
         let now = self.live.get().lost.unwrap_or_else(tablet_core::now);
-        for t in self.tickers.borrow().iter() {
+        for t in self
+            .ask_tickers
+            .borrow()
+            .iter()
+            .chain(self.tickers.borrow().iter())
+        {
             t.label.set_label(&(t.text)(now));
         }
     }
@@ -997,34 +1209,147 @@ impl Board {
         }
         self.tabs.select(self.tab.get());
         self.tabs.set_badge(Tab::Doctor, None, s.doctor.broken());
+        // Always keep agent requests up to date even while a Wi-Fi form or
+        // filter entry is active so requests are never hidden behind a form.
+        let ask_sig = serde_json::to_string(&s.asks).unwrap_or_default();
+        let mut ask_changed = false;
+        if *self.built_ask.borrow() != ask_sig {
+            ask_changed = true;
+            *self.built_ask.borrow_mut() = ask_sig;
+            let focused_ask = gtk::prelude::GtkWindowExt::focus(self.drawer.window())
+                .map(|w| w.widget_name().to_string())
+                .filter(|n| n.starts_with("ask:"));
+            self.ask_tickers.borrow_mut().clear();
+            self.drawn.borrow_mut().retain(|n| !n.starts_with("ask:"));
+            self.render_ask(&s);
+            if let Some(name) = focused_ask {
+                let same = named(&self.ask, &name);
+                if same.is_none_or(|w| !w.grab_focus()) {
+                    gtk::prelude::GtkWindowExt::set_focus(
+                        self.drawer.window(),
+                        None::<&gtk::Widget>,
+                    );
+                    self.unfocused.set(true);
+                }
+            }
+            let drawn = self.drawn.borrow();
+            self.since
+                .borrow_mut()
+                .retain(|n, _| n.starts_with(PRIMARY) || drawn.contains(n));
+        }
+
         // Rebuild only when something shown changed: rebuilding resets
-        // hover and focus.
+        // hover and focus. On Wi-Fi, keep active form inputs intact and
+        // refresh the scan list in place when only the filter has focus.
         let sig = signature(&s, self.tab.get());
+        let mut dropped_focused_form = false;
+        if self.tab.get() == Tab::Wifi && !self.built.borrow().is_empty() {
+            let sel = self.wifi_selected();
+            if let Some(sel) = sel {
+                let now_connected = s
+                    .network
+                    .wifi
+                    .networks
+                    .iter()
+                    .any(|n| n.ssid == sel && n.connected);
+                let in_scan = s.network.wifi.networks.iter().any(|n| n.ssid == sel);
+                let active = self.wifi_form_active_in_ui();
+                if now_connected || (!in_scan && !active) {
+                    self.wifi_selected.borrow_mut().take();
+                    self.wifi_pw.borrow_mut().take();
+                    if active {
+                        dropped_focused_form = true;
+                        gtk::prelude::GtkWindowExt::set_focus(
+                            self.drawer.window(),
+                            None::<&gtk::Widget>,
+                        );
+                        self.unfocused.set(true);
+                    }
+                    self.built.borrow_mut().clear();
+                }
+            }
+            if self.wifi_hidden_open.get() || self.wifi_selected.borrow().is_some() {
+                if ask_changed {
+                    self.tick();
+                }
+                return;
+            }
+            if !dropped_focused_form && self.focus_in_filter() {
+                if *self.built.borrow() != sig
+                    && s.network.wifi.backend != "none"
+                    && self.wifi_list.borrow().is_some()
+                {
+                    *self.built.borrow_mut() = sig;
+                    crate::views::refresh_wifi_in_place(self, &s);
+                    self.tick();
+                    return;
+                } else if *self.built.borrow() == sig {
+                    if ask_changed {
+                        self.tick();
+                    }
+                    return;
+                }
+            }
+        }
         if *self.built.borrow() == sig {
+            if ask_changed {
+                self.tick();
+            }
             return;
         }
         *self.built.borrow_mut() = sig;
-        let focused = gtk::prelude::GtkWindowExt::focus(self.drawer.window())
+        let focus_w = gtk::prelude::GtkWindowExt::focus(self.drawer.window());
+        let had_content_focus = focus_w
+            .as_ref()
+            .is_some_and(|w| w.is_ancestor(&self.content) || w == &self.content);
+        let focused = focus_w
             .map(|w| w.widget_name().to_string())
-            .filter(|n| n.contains(':'));
+            .filter(|n| n.contains(':') && !n.starts_with("ask:"));
         self.tickers.borrow_mut().clear();
         self.areas.borrow_mut().clear();
-        self.drawn.borrow_mut().clear();
-        self.render_ask(&s);
+        self.wifi_list.borrow_mut().take();
+        self.wifi_radio.borrow_mut().take();
+        self.wifi_filter_entry.borrow_mut().take();
+        self.wifi_pw.borrow_mut().take();
+        self.drawn.borrow_mut().retain(|n| n.starts_with("ask:"));
+        if had_content_focus {
+            // Clear focus before clearing children so GTK4 cannot keep a removed GtkText
+            // or auto-move focus onto a neighbor during unparenting.
+            gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
+        }
         clear(&self.content);
         match self.tab.get() {
             Tab::Now => self.render_now(&s),
+            Tab::Wifi => crate::views::render_wifi(self, &self.content, &s),
+            Tab::Map => crate::views::render_map(self, &self.content, &s, &self.cfg.borrow()),
             Tab::Checks => self.render_checks(&s),
             Tab::Doctor => self.render_doctor(&s),
             Tab::History => self.render_history(&s),
         }
-        if let Some(name) = focused {
+        let now_in_editable =
+            gtk::prelude::GtkWindowExt::focus(self.drawer.window()).is_some_and(|w| {
+                w.is_ancestor(&self.content)
+                    && (w.is::<gtk::Editable>()
+                        || w.ancestor(gtk::Editable::static_type()).is_some())
+            });
+        if dropped_focused_form {
+            gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
+            self.unfocused.set(true);
+        } else if let Some(name) = focused {
             // Back on the same button, or on none: never on its neighbor.
-            let same = named(&self.ask, &name).or_else(|| named(&self.content, &name));
-            if same.is_none_or(|w| !w.grab_focus()) {
-                gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
-                self.unfocused.set(true);
+            if !now_in_editable {
+                let same = named(&self.content, &name).or_else(|| named(&self.ask, &name));
+                if same.is_none_or(|w| !w.grab_focus()) {
+                    gtk::prelude::GtkWindowExt::set_focus(
+                        self.drawer.window(),
+                        None::<&gtk::Widget>,
+                    );
+                    self.unfocused.set(true);
+                }
             }
+        } else if had_content_focus && !now_in_editable {
+            gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
+            self.unfocused.set(true);
         }
         {
             let drawn = self.drawn.borrow();
@@ -1061,7 +1386,7 @@ impl Board {
         // As a sentence that wraps: with a request waiting, the keys are
         // more than one line of the panel, and hints would cut each one.
         let hints = match self.live.get().lost {
-            Some(_) => vec![("1-4", "tabs"), ("Esc", "close")],
+            Some(_) => vec![("1-6", "tabs"), ("Esc", "close")],
             None => view::hints(s),
         };
         self.footer.set_text(&keys::hints(&hints));
@@ -1090,7 +1415,7 @@ impl Board {
         let elapsed = label("", &["t-label"]);
         let at = a.at;
         row.append(&elapsed);
-        self.tickers.borrow_mut().push(Ticker {
+        self.ask_tickers.borrow_mut().push(Ticker {
             label: elapsed,
             text: Box::new(move |now| span(now - at)),
         });
@@ -1235,6 +1560,9 @@ impl Board {
     }
 
     fn render_now(self: &Rc<Self>, s: &Snapshot) {
+        if let Some(pc) = crate::views::portal_card(self, s) {
+            self.content.append(&pc);
+        }
         if s.profiles.is_empty() && s.config_error.is_some() {
             let c = card(&[]);
             c.append(&wrapped(
@@ -1290,6 +1618,10 @@ impl Board {
                 c.append(&row);
             }
             self.content.append(&c);
+        }
+        let cfg = self.cfg.borrow().clone();
+        for nc in crate::views::now_network_cards(self, s, &cfg) {
+            self.content.append(&nc);
         }
     }
 
@@ -1532,6 +1864,9 @@ impl Board {
     }
 
     fn render_checks(self: &Rc<Self>, s: &Snapshot) {
+        for nc in crate::views::checks_network_cards(s) {
+            self.content.append(&nc);
+        }
         let up: Vec<&ProfileView> = s
             .profiles
             .iter()
@@ -1766,6 +2101,8 @@ impl Board {
             "",
         ));
         self.content.append(&cfgc);
+        self.content
+            .append(&crate::views::doctor_network_card(s, &self.cfg.borrow()));
     }
 
     fn render_history(&self, s: &Snapshot) {
@@ -1840,6 +2177,37 @@ fn signature(s: &Snapshot, tab: Tab) -> String {
     for o in &mut s.others {
         o.stats.clear();
     }
+    // Live byte/packet counters and probe timings only need to trigger rebuilds on Checks.
+    if tab != Tab::Checks {
+        for l in &mut s.network.links {
+            l.counters = Default::default();
+        }
+        if let Some(lan) = &mut s.network.lan {
+            lan.at = 0.0;
+            lan.portal_ms = None;
+            lan.dns_ms = None;
+            for pr in &mut lan.probes {
+                pr.ms = 0;
+            }
+        }
+        for p in &mut s.profiles {
+            if let Some(ch) = &mut p.checks {
+                ch.at = 0.0;
+                for pr in &mut ch.probes {
+                    pr.ms = 0;
+                }
+            }
+        }
+    }
+    if tab != Tab::Wifi {
+        s.network.wifi.networks.clear();
+    } else {
+        s.network.wifi.active_rate_mbps = None;
+        s.network.wifi.active_rssi = s.network.wifi.active_rssi.map(|r| (r / 5) * 5);
+        for n in &mut s.network.wifi.networks {
+            n.rssi_dbm = (n.rssi_dbm / 5) * 5;
+        }
+    }
     format!("{tab:?}{}", serde_json::to_string(&s).unwrap_or_default())
 }
 
@@ -1887,5 +2255,227 @@ mod tests {
         assert!(!l.heard_now(131.0));
         assert_eq!(l.finish_ping(old_seq, false, 135.0), PingOutcome::Stale);
         assert!(l.lost.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires GTK4 display (run under xvfb-run or broadwayd)"]
+    fn wifi_form_focus_and_dropout_live() {
+        use tablet_core::model::Ask;
+        use tablet_core::network::{WifiNetwork, WifiSecurity, WifiState};
+
+        let pump = |ms: u64| {
+            let ctx = glib::MainContext::default();
+            let until = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < until {
+                while ctx.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let make_snap = |nets: Vec<WifiNetwork>, with_ask: bool| -> Snapshot {
+            let mut s = Snapshot::default();
+            s.network.online = true;
+            s.network.wifi = WifiState {
+                backend: "iwd".into(),
+                device: Some("wlan0".into()),
+                powered: true,
+                networks: nets,
+                ..Default::default()
+            };
+            if with_ask {
+                s.asks.push(Ask {
+                    id: 1,
+                    profile: "work".into(),
+                    requester: "agent".into(),
+                    reason: "test".into(),
+                    ..Default::default()
+                });
+            }
+            s
+        };
+        let net = |ssid: &str, sec: WifiSecurity, connected: bool| WifiNetwork {
+            id: ssid.into(),
+            ssid: ssid.into(),
+            band: "5 GHz".into(),
+            rssi_dbm: -60,
+            security: sec,
+            connected,
+            saved: false,
+            ..Default::default()
+        };
+
+        let app = gtk::Application::builder()
+            .application_id("org.lamproom.tablet.test")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        let (tx, _rx) = async_channel::unbounded();
+        app.connect_activate(move |app| {
+            let board = Board::new(app, tx.clone(), true);
+            board.drawer().window().present();
+            pump(50);
+
+            let both = vec![
+                net("Lab-WPA3", WifiSecurity::Wpa3, false),
+                net("Home-5G", WifiSecurity::Wpa2, false),
+            ];
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(both.clone(), true)),
+            }));
+            board.set_tab(Tab::Wifi);
+            board.drawer().open(None, |_| {});
+            board.render();
+            pump(50);
+
+            // 1a. Select AP, verify pw_in is rooted and focused, type secret, drop AP from scan.
+            board.set_wifi_selected(Some("Lab-WPA3".into()));
+            pump(30);
+            let pw = board
+                .wifi_pw
+                .borrow()
+                .clone()
+                .expect("password entry must be mounted");
+            let focused =
+                gtk::prelude::GtkWindowExt::focus(board.drawer().window()).expect("pw focused");
+            assert!(
+                focused.is_ancestor(&pw) || &focused == pw.upcast_ref::<gtk::Widget>(),
+                "password entry must grab focus on open"
+            );
+            pw.set_text("secret");
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(
+                    vec![net("Home-5G", WifiSecurity::Wpa2, false)],
+                    true,
+                )),
+            }));
+            pump(30);
+            assert_eq!(board.wifi_selected().as_deref(), Some("Lab-WPA3"));
+            assert_eq!(board.wifi_pw.borrow().as_ref().unwrap().text(), "secret");
+
+            // 1b. Clear text and focus, drop AP again -> selection clears cleanly without panic.
+            board.wifi_pw.borrow().as_ref().unwrap().set_text("");
+            gtk::prelude::GtkWindowExt::set_focus(board.drawer().window(), None::<&gtk::Widget>);
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(
+                    vec![net("Home-5G", WifiSecurity::Wpa2, false)],
+                    true,
+                )),
+            }));
+            pump(30);
+            assert_eq!(board.wifi_selected(), None);
+
+            // 1c. Re-select AP, keep focus, AP becomes connected -> form closes, unfocused = true.
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(both.clone(), true)),
+            }));
+            board.set_wifi_selected(Some("Lab-WPA3".into()));
+            pump(30);
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(
+                    vec![
+                        net("Lab-WPA3", WifiSecurity::Wpa3, true),
+                        net("Home-5G", WifiSecurity::Wpa2, false),
+                    ],
+                    true,
+                )),
+            }));
+            pump(30);
+            assert_eq!(board.wifi_selected(), None);
+            let f2 = gtk::prelude::GtkWindowExt::focus(board.drawer().window());
+            assert!(
+                f2.is_none(),
+                "expected no focus after submit, got {f2:?} (name={:?})",
+                f2.as_ref().map(|w| w.widget_name())
+            );
+            assert!(board.unfocused.get());
+
+            // 2. Submit via set_wifi_selected(None) while pw_in focused -> no stale GtkText, unfocused = true.
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(both.clone(), true)),
+            }));
+            board.set_wifi_selected(Some("Lab-WPA3".into()));
+            pump(30);
+            assert!(gtk::prelude::GtkWindowExt::focus(board.drawer().window()).is_some());
+            board.set_wifi_selected(None);
+            pump(30);
+            let f2 = gtk::prelude::GtkWindowExt::focus(board.drawer().window());
+            assert!(
+                f2.is_none(),
+                "expected no focus after submit, got {f2:?} (name={:?})",
+                f2.as_ref().map(|w| w.widget_name())
+            );
+            assert!(board.unfocused.get());
+
+            // 3a. Open hidden form, move focus to filter, type "Home" -> focus stays in filter.
+            board.toggle_hidden_wifi();
+            pump(30);
+            let fe = board
+                .wifi_filter_entry
+                .borrow()
+                .clone()
+                .expect("filter entry must be mounted");
+            let hidden_focused =
+                gtk::prelude::GtkWindowExt::focus(board.drawer().window()).expect("ssid focused");
+            assert!(!hidden_focused.is_ancestor(&fe));
+            assert!(fe.grab_focus());
+            fe.set_text("Home");
+            pump(250);
+            assert!(board.wifi_hidden_open());
+            assert!(
+                board.focus_in_filter(),
+                "filter must keep focus with hidden form open"
+            );
+            board.toggle_hidden_wifi();
+            pump(30);
+
+            // 3b-pre. Mutual exclusion: opening AP form while hidden form is open closes hidden and focuses pw_in.
+            board.toggle_hidden_wifi();
+            pump(30);
+            assert!(board.wifi_hidden_open());
+            let fe = board.wifi_filter_entry.borrow().clone().unwrap();
+            fe.set_text("");
+            pump(250);
+            board.set_wifi_selected(Some("Lab-WPA3".into()));
+            pump(30);
+            assert!(
+                !board.wifi_hidden_open(),
+                "AP selection must close hidden form"
+            );
+            assert_eq!(board.wifi_selected().as_deref(), Some("Lab-WPA3"));
+            let pw = board.wifi_pw.borrow().clone().expect("pw_in mounted");
+            let focused_after_switch =
+                gtk::prelude::GtkWindowExt::focus(board.drawer().window()).expect("pw focused");
+            assert!(
+                focused_after_switch.is_ancestor(&pw)
+                    || &focused_after_switch == pw.upcast_ref::<gtk::Widget>(),
+                "pw_in must have focus after switching from hidden form"
+            );
+
+            // 3b. Select AP with clear filter, move focus to filter, type "Lab" -> form stays open & no focus theft.
+            let fe = board.wifi_filter_entry.borrow().clone().unwrap();
+            assert!(fe.grab_focus());
+            fe.set_text("Lab");
+            pump(250);
+            assert_eq!(board.wifi_selected().as_deref(), Some("Lab-WPA3"));
+            assert!(board.wifi_pw.borrow().is_some());
+            assert!(
+                board.focus_in_filter(),
+                "filter must keep focus with selected form open"
+            );
+
+            // Full rebuild with non-empty saved filter keeps focus on a named join button.
+            board.set_wifi_selected(None);
+            pump(50);
+            let join_btn = named(&board.content, "wifi:join:Lab-WPA3").expect("join button");
+            assert!(join_btn.grab_focus());
+            board.built.borrow_mut().clear();
+            board.render();
+            pump(250);
+            let still =
+                gtk::prelude::GtkWindowExt::focus(board.drawer().window()).map(|w| w.widget_name());
+            assert_eq!(still.as_deref(), Some("wifi:join:Lab-WPA3"));
+
+            board.drawer().window().close();
+            app.quit();
+        });
+        app.run_with_args::<&str>(&[]);
     }
 }

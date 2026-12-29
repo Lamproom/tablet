@@ -13,6 +13,8 @@ fn main() {
 mod drawer;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod views;
 
 #[cfg(target_os = "linux")]
 fn main() -> gtk::glib::ExitCode {
