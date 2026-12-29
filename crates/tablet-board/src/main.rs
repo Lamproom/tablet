@@ -12,8 +12,6 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod drawer;
 #[cfg(target_os = "linux")]
-mod kit;
-#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 mod views;

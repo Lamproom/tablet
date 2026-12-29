@@ -1,344 +1,38 @@
-/* Tablet's own widgets and Lamproom kit prototype (`k-*`), layered over
-   bar-anchor's shared look.css. Strictly uses `@ba_*` color tokens (zero hex
-   literals) and `em` font sizing so every preset in all 8 Depot palettes
-   (6 dark + 2 light) keeps >= 4.5:1 text and >= 3:1 mark contrast. */
-
-/* Compact tab padding so 6 natural-width tabs fit cleanly inside 400px
-   (default) and 500px (large) without forcing horizontal panel growth. */
-window.tablet .tabs button {
-  padding: 4px 7px;
-}
+/* Tablet-specific widget rules layered over bar-anchor v0.12.0's shared
+   look.css and kit (`k-*` classes). Uses only `@ba_*` tokens (zero hex
+   literals) and `em` font sizing. */
 
 .mono { font-size: 0.92em; }
-.num { font-feature-settings: "tnum"; }
 
 /* A tunnel that is up and not proven yet: the lamp and chip in plain text. */
 .header .lamp.plain, .header .chip.plain { color: @ba_fg; }
 .header .chip.plain { background: alpha(@ba_fg, 0.12); }
 
-/* ---- semantic tone helpers (text never uses @ba_idle; use @ba_dim) ---- */
-.k-go { color: @ba_go; }
-.k-caution { color: @ba_caution; }
-.k-burn { color: @ba_burn; }
-.k-stop { color: @ba_stop; }
-.k-frost { color: @ba_frost; }
-.k-violet { color: @ba_violet; }
-.k-idle { color: @ba_dim; }
-.k-plain { color: @ba_fg; }
-
-/* ---- kit cards (`k-card`) ---- */
-.k-card, .card {
+/* Tablet legacy surface and text classes used alongside bar-anchor's kit. */
+.card {
   background: @ba_tile;
   border: 1px solid alpha(@ba_border, 0.55);
   border-radius: 11px;
   padding: 10px 11px;
   color: @ba_fg;
 }
-.k-card.k-quiet { border-color: alpha(@ba_border, 0.50); }
-.k-card.k-outline.k-go { border-color: alpha(@ba_go, 0.72); }
-.k-card.k-outline.k-frost { border-color: alpha(@ba_frost, 0.72); }
-.k-card.k-outline.k-caution { border-color: alpha(@ba_caution, 0.72); }
-.k-card.k-outline.k-burn { border-color: alpha(@ba_burn, 0.72); }
-.k-card.k-outline.k-stop { border-color: alpha(@ba_stop, 0.75); }
-.k-card.k-outline.k-violet { border-color: alpha(@ba_violet, 0.72); }
-.k-card.k-outline.k-idle { border-color: alpha(@ba_border, 0.65); }
-
-/* Tinted fills stay <= 0.08 on tile (0 on violet) for WCAG across all 8 themes. */
-.k-card.k-tint.k-go { border-color: alpha(@ba_go, 0.72); background: mix(@ba_tile, @ba_go, 0.06); }
-.k-card.k-tint.k-frost { border-color: alpha(@ba_frost, 0.72); background: mix(@ba_tile, @ba_frost, 0.06); }
-.k-card.k-tint.k-caution { border-color: alpha(@ba_caution, 0.74); background: mix(@ba_tile, @ba_caution, 0.06); }
-.k-card.k-tint.k-burn { border-color: alpha(@ba_burn, 0.74); background: mix(@ba_tile, @ba_burn, 0.07); }
-.k-card.k-tint.k-stop { border-color: alpha(@ba_stop, 0.78); background: mix(@ba_tile, @ba_stop, 0.07); }
-.k-card.k-tint.k-violet { border-color: alpha(@ba_violet, 0.72); }
-
-.k-card.k-selected {
-  border-color: @ba_accent;
-  background: mix(@ba_tile, @ba_accent, 0.08);
-}
-
-/* Outline-only badges inside tinted surfaces keep >= 4.5:1 across all 8 themes. */
-.k-card.k-tint .k-badge,
-.k-card.k-selected .k-badge,
-.k-row.k-burn .k-badge {
-  background: transparent;
-}
-
-/* ---- typography (em-based, >= 0.81em = 10.5px at default scale) ---- */
-.k-label, .t-label {
+.t-label {
   color: @ba_dim;
   font-size: 0.82em;
   font-weight: bold;
   letter-spacing: 0.9px;
 }
-.k-label.k-go { color: @ba_go; }
-.k-label.k-caution { color: @ba_caution; }
-.k-label.k-burn { color: @ba_burn; }
-.k-label.k-stop { color: @ba_stop; }
-.k-label.k-frost { color: @ba_frost; }
-.k-label.k-violet { color: @ba_violet; }
-.k-label.k-idle { color: @ba_dim; }
-
-.k-kicker {
-  color: @ba_dim;
-  font-size: 0.81em;
-  font-weight: bold;
-  letter-spacing: 0.8px;
-}
-.k-sub { font-size: 0.85em; }
 .big { font-size: 1.50em; font-weight: bold; font-feature-settings: "tnum"; }
 .card-title { font-size: 1.15em; font-weight: bold; color: @ba_bright; }
 .reason { font-size: 0.92em; }
 .peak { font-size: 0.81em; }
 .what { font-weight: bold; }
 
-/* ---- badges & badge rows (fills <= 0.06 on tile/well) ---- */
-.k-badge {
-  border: 1px solid alpha(@ba_border, 0.78);
-  border-radius: 5px;
-  padding: 0.24em 0.55em 0.16em 0.55em;
-  font-size: 0.82em;
-  font-weight: bold;
-  color: @ba_dim;
-  background: @ba_well;
-}
-.k-badge.k-go { color: @ba_go; border-color: alpha(@ba_go, 0.70); background: alpha(@ba_go, 0.06); }
-.k-badge.k-caution { color: @ba_caution; border-color: alpha(@ba_caution, 0.70); background: alpha(@ba_caution, 0.06); }
-.k-badge.k-burn { color: @ba_burn; border-color: alpha(@ba_burn, 0.72); background: alpha(@ba_burn, 0.06); }
-.k-badge.k-stop { color: @ba_stop; border-color: alpha(@ba_stop, 0.72); background: alpha(@ba_stop, 0.06); }
-.k-badge.k-frost { color: @ba_frost; border-color: alpha(@ba_frost, 0.70); background: alpha(@ba_frost, 0.06); }
-.k-badge.k-violet { color: @ba_violet; border-color: alpha(@ba_violet, 0.70); background: transparent; }
-.k-badge.k-idle { color: @ba_dim; border-color: alpha(@ba_border, 0.75); background: @ba_well; }
-.k-badge.k-plain { color: @ba_fg; border-color: alpha(@ba_border, 0.78); background: @ba_well; }
-
-.k-badge-row {
-  padding: 0;
-  margin: 0;
-  background: transparent;
-  border: none;
-}
-
-/* ---- diagnostic / check rows ---- */
-.k-mark-row { padding: 1px 0; }
-.k-mark { font-weight: bold; min-width: 14px; }
-.k-mark-text { color: @ba_fg; font-size: 0.92em; }
-.k-mark-val { font-size: 0.88em; }
-
-/* ---- key/value grid ---- */
-.k-kv { margin-top: 2px; }
-.k-kv-k { color: @ba_dim; font-size: 0.88em; }
-.k-kv-v { color: @ba_bright; font-size: 0.88em; }
-.k-kv-v.k-go { color: @ba_go; }
-.k-kv-v.k-caution { color: @ba_caution; }
-.k-kv-v.k-burn { color: @ba_burn; }
-.k-kv-v.k-stop { color: @ba_stop; }
-.k-kv-v.k-frost { color: @ba_frost; }
-
-/* ---- two-line list rows ---- */
-.k-row {
-  background: @ba_well;
-  border: 1px solid alpha(@ba_border, 0.72);
-  border-radius: 9px;
-  padding: 7px 9px;
-}
-.k-row.k-burn {
-  border-color: alpha(@ba_burn, 0.72);
-  background: mix(@ba_well, @ba_burn, 0.05);
-}
-.k-row-title { font-weight: bold; color: @ba_bright; font-size: 0.95em; }
-.k-row-val { font-size: 0.86em; }
-
-/* ---- radio bar & GTK switch ---- */
+/* Wi-Fi radio control strip (sits outside .k-card/.k-row). */
 .k-radio-bar {
   background: @ba_tile;
   border: 1px solid alpha(@ba_border, 0.65);
   border-radius: 10px;
   padding: 6px 9px;
 }
-window.tablet switch {
-  background: @ba_well;
-  border: 1px solid alpha(@ba_border, 0.85);
-  border-radius: 999px;
-  box-shadow: none;
-  outline: none;
-  min-width: 36px;
-  min-height: 20px;
-  padding: 0;
-}
-window.tablet switch:checked {
-  background: alpha(@ba_go, 0.30);
-  border-color: alpha(@ba_go, 0.80);
-}
-window.tablet switch:focus-visible {
-  outline: 2px solid @ba_accent;
-  outline-offset: 2px;
-}
-window.tablet switch slider {
-  background: @ba_dim;
-  border: none;
-  box-shadow: none;
-  outline: none;
-  border-radius: 999px;
-  min-width: 14px;
-  min-height: 14px;
-  margin: 2px;
-}
-window.tablet switch:checked slider {
-  background: @ba_go;
-}
-window.tablet switch:disabled { opacity: 0.5; }
-
-/* ---- wells: always bordered so Paper & Latte stay crisp ---- */
-.k-well-strip, .k-graph-well, .k-cmd-well, .k-map-well {
-  background: @ba_well;
-  border: 1px solid alpha(@ba_border, 0.75);
-  border-radius: 8px;
-  padding: 6px 8px;
-}
-.k-graph-well { padding: 7px 8px 5px 8px; }
-.k-cmd-well { padding: 6px 9px; color: @ba_bright; }
-.k-map-well { border-radius: 10px; padding: 8px; }
-
-/* ---- neutral info strip (Now egress; never set font-size on container) ---- */
-.k-strip {
-  background: @ba_well;
-  border: 1px solid alpha(@ba_border, 0.72);
-  border-radius: 8px;
-  padding: 6px 9px;
-  color: @ba_fg;
-}
-
-/* ---- peer RTT chips inside well strip (size lives on label only) ---- */
-.k-peer-chip {
-  padding: 0.16em 0.48em;
-  border-radius: 5px;
-  background: @ba_tile;
-  border: 1px solid alpha(@ba_border, 0.65);
-}
-.k-peer-text {
-  font-size: 0.85em;
-}
-
-/* ---- flow diagram nodes (real Pango GTK4 widgets) ---- */
-.k-map-col-hdr {
-  color: @ba_dim;
-  font-size: 0.81em;
-  font-weight: bold;
-  letter-spacing: 0.7px;
-  margin-bottom: 2px;
-}
-.k-map-node {
-  background: @ba_tile;
-  border: 1px solid alpha(@ba_border, 0.75);
-  border-radius: 8px;
-  padding: 5px 7px;
-}
-.k-map-node.k-go { border-color: alpha(@ba_go, 0.75); }
-.k-map-node.k-frost { border-color: alpha(@ba_frost, 0.75); }
-.k-map-node.k-caution { border-color: alpha(@ba_caution, 0.75); }
-.k-map-node.k-burn { border-color: alpha(@ba_burn, 0.75); }
-.k-map-node.k-stop { border-color: alpha(@ba_stop, 0.75); }
-.k-map-node.k-plain { border-color: alpha(@ba_fg, 0.65); }
-.k-map-node.k-idle { border-style: dashed; border-color: alpha(@ba_border, 0.78); }
-.k-map-title { font-size: 0.85em; font-weight: bold; color: @ba_bright; }
-.k-map-title.k-go { color: @ba_go; }
-.k-map-title.k-frost { color: @ba_frost; }
-.k-map-title.k-caution { color: @ba_caution; }
-.k-map-title.k-burn { color: @ba_burn; }
-.k-map-title.k-stop { color: @ba_stop; }
-.k-map-title.k-plain { color: @ba_bright; }
-.k-map-title.k-idle { color: @ba_dim; }
-.k-map-sub { font-size: 0.81em; color: @ba_dim; }
-
-/* ---- legend bar ---- */
-.k-legend {
-  padding: 0;
-  margin: 0;
-  background: transparent;
-  border: none;
-}
-.k-legend-label { font-size: 0.81em; color: @ba_dim; }
-
-/* ---- aligned table grid ---- */
-.k-table-hdr {
-  color: @ba_dim;
-  font-size: 0.81em;
-  font-weight: bold;
-  letter-spacing: 0.6px;
-  padding-bottom: 2px;
-}
-.k-table-cell { font-size: 0.85em; color: @ba_fg; }
-.k-table-cell.bright { color: @ba_bright; font-weight: bold; }
-.k-table-cell.dim { color: @ba_dim; }
-.k-table-cell.k-frost { color: @ba_frost; }
-
-/* ---- history day separator ---- */
-.k-day-sep {
-  color: @ba_dim;
-  font-size: 0.81em;
-  font-weight: bold;
-  letter-spacing: 0.8px;
-  border-bottom: 1px solid alpha(@ba_border, 0.45);
-  padding-bottom: 2px;
-  margin-top: 4px;
-}
-
-/* ---- scroll cue overlay ---- */
-.k-scroll-cue {
-  background: linear-gradient(to bottom, alpha(@ba_menu, 0.0), @ba_menu 84%);
-  padding: 14px 0 3px 0;
-}
-.k-scroll-pill {
-  background: @ba_tile;
-  border: 1px solid alpha(@ba_border, 0.75);
-  border-radius: 999px;
-  padding: 0.20em 0.72em 0.14em 0.72em;
-  font-size: 0.81em;
-  color: @ba_dim;
-}
-
-/* ---- footer wrapping key-caps (.footer already sets 11px) ---- */
-.k-footer-hints {
-  padding: 0;
-  margin: 0;
-  background: transparent;
-  border: none;
-}
-.k-hint-text { color: @ba_dim; }
-
-/* ---- buttons ---- */
-.actions button:disabled, button.flat-chip:disabled { opacity: 0.50; }
-.k-card.k-tint.k-stop .actions button.primary,
-.k-card.k-tint.k-caution .actions button.primary,
-.k-card.k-tint.k-burn .actions button.primary {
-  background: @ba_caution;
-  border-color: @ba_caution;
-  color: @ba_ink;
-}
-.actions button:focus-visible, button.flat-chip:focus-visible {
-  outline: 2px solid @ba_accent;
-  outline-offset: 1px;
-}
-button.flat-chip.k-mini {
-  padding: 1px 7px;
-  font-size: 0.84em;
-}
-
-/* ---- form inputs inside cards ---- */
-window.tablet dropdown button {
-  background: @ba_well;
-  border: 1px solid alpha(@ba_border, 0.85);
-  border-radius: 8px;
-  color: @ba_bright;
-  padding: 4px 9px;
-}
-window.tablet checkbutton { color: @ba_fg; font-size: 0.90em; }
-window.tablet checkbutton check {
-  background: @ba_well;
-  border: 1px solid alpha(@ba_border, 0.85);
-  border-radius: 4px;
-}
-window.tablet checkbutton check:checked {
-  background: @ba_accent;
-  border-color: @ba_accent;
-  color: @ba_ink;
-}
+.k-radio-bar .actions button:disabled { opacity: 0.50; }

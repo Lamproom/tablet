@@ -4,10 +4,10 @@
 //! Checks has the probe matrix, DNS, counters and `why`; Doctor has openvpn3 and
 //! network-stack health; History has what happened.
 
-use crate::kit::{self, Emphasis, Mark, Tone as KTone};
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{self, Close, Drawer, Opening, Options, Presence, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
+use bar_anchor::kit::{self, Emphasis, Mark};
 use bar_anchor::look::Ink;
 use bar_anchor::widgets::{self, Again, Header, Notice, Status, Tabs, Tone, clear};
 use gtk::prelude::*;
@@ -265,12 +265,12 @@ fn named(root: &impl IsA<gtk::Widget>, name: &str) -> Option<gtk::Widget> {
     None
 }
 
-fn phase_tone(p: Phase) -> KTone {
+fn phase_tone(p: Phase) -> Status {
     match p {
-        Phase::Held => KTone::Frost,
-        Phase::Off => KTone::Idle,
-        Phase::Starting | Phase::Reconnecting | Phase::SignIn => KTone::Caution,
-        Phase::Stale | Phase::Failed | Phase::Dropped => KTone::Stop,
+        Phase::Held => Status::Frost,
+        Phase::Off => Status::Idle,
+        Phase::Starting | Phase::Reconnecting | Phase::SignIn => Status::Caution,
+        Phase::Stale | Phase::Failed | Phase::Dropped => Status::Stop,
     }
 }
 
@@ -281,7 +281,8 @@ fn lamp_status(lamp: &str) -> (Status, bool) {
         "held" => (Status::Frost, false),
         "lan-ok" | "wifi-ok" => (Status::Go, false),
         "unchecked" => (Status::Idle, true),
-        "degraded" | "connecting" | "signin" | "asking" | "portal" => (Status::Caution, false),
+        "degraded" | "connecting" | "signin" | "asking" => (Status::Caution, false),
+        "portal" => (Status::Burn, false),
         "stale" | "failed" | "dropped" | "broken" | "down" => (Status::Stop, false),
         _ => (Status::Idle, false),
     }
@@ -411,7 +412,7 @@ pub struct Board {
     wifi_selected: RefCell<Option<String>>,
     wifi_hidden_open: Cell<bool>,
     wifi_list: RefCell<Option<gtk::Box>>,
-    wifi_radio: RefCell<Option<(gtk::Switch, Rc<Cell<bool>>)>>,
+    wifi_radio: RefCell<Option<kit::SwitchHandle>>,
     wifi_count: RefCell<Option<gtk::Label>>,
     wifi_filter_entry: RefCell<Option<gtk::SearchEntry>>,
     wifi_pw: RefCell<Option<gtk::PasswordEntry>>,
@@ -444,6 +445,7 @@ impl Board {
         ask.set_visible(false);
 
         let tabs = Tabs::new(&Tab::ALL.map(|t| (t, t.label())), true);
+        tabs.set_compact(true);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
         let (scroll_overlay, scroll) = kit::scroll_body(&content);
@@ -987,24 +989,19 @@ impl Board {
     pub(crate) fn set_wifi_widgets(
         &self,
         list: gtk::Box,
-        radio: gtk::Switch,
-        radio_guard: Rc<Cell<bool>>,
+        radio: kit::SwitchHandle,
         count: gtk::Label,
         filter: gtk::SearchEntry,
     ) {
         *self.wifi_list.borrow_mut() = Some(list);
-        *self.wifi_radio.borrow_mut() = Some((radio, radio_guard));
+        *self.wifi_radio.borrow_mut() = Some(radio);
         *self.wifi_count.borrow_mut() = Some(count);
         *self.wifi_filter_entry.borrow_mut() = Some(filter);
     }
 
     pub(crate) fn sync_wifi_radio(&self, powered: bool, online: bool) {
-        if let Some((sw, guard)) = self.wifi_radio.borrow().as_ref() {
-            guard.set(true);
-            sw.set_active(powered);
-            sw.set_state(powered);
-            sw.set_sensitive(online);
-            guard.set(false);
+        if let Some(h) = self.wifi_radio.borrow().as_ref() {
+            h.sync(powered, online);
         }
     }
 
@@ -1282,7 +1279,7 @@ impl Board {
         match p.key {
             gdk::Key::Return | gdk::Key::KP_Enter => {
                 // Any focused activatable widget keeps Enter regardless of arrow navigation.
-                if self.activatable_focused() {
+                if p.yields_enter(self.drawer.window()) {
                     return glib::Propagation::Proceed;
                 }
                 let wifi_form = self.tab.get() == Tab::Wifi
@@ -1343,22 +1340,6 @@ impl Board {
     /// the second time when not.
     fn pressed_again(self: &Rc<Self>, name: &str, how: &str) -> bool {
         self.confirm_again(name, &format!("{how} to reconnect {name}"))
-    }
-
-    /// Whether focus is currently on any widget (or its child) that handles Enter itself.
-    fn activatable_focused(&self) -> bool {
-        gtk::prelude::GtkWindowExt::focus(self.drawer.window()).is_some_and(|w| {
-            w.is::<gtk::Button>()
-                || w.is::<gtk::Switch>()
-                || w.is::<gtk::CheckButton>()
-                || w.is::<gtk::ToggleButton>()
-                || w.is::<gtk::DropDown>()
-                || w.ancestor(gtk::Button::static_type()).is_some()
-                || w.ancestor(gtk::Switch::static_type()).is_some()
-                || w.ancestor(gtk::CheckButton::static_type()).is_some()
-                || w.ancestor(gtk::ToggleButton::static_type()).is_some()
-                || w.ancestor(gtk::DropDown::static_type()).is_some()
-        })
     }
 
     /// The press before this one was so short ago that they are one.
@@ -1780,7 +1761,7 @@ impl Board {
         let Some(a) = waiting.first() else {
             return;
         };
-        let c = kit::card(Some(KTone::Caution), Emphasis::Tint);
+        let c = kit::card(Some(Status::Caution), Emphasis::Tint);
         let elapsed = widgets::label("", &["k-label", "k-caution", "num"]);
         let at = a.at;
         self.ask_tickers.borrow_mut().push(Ticker {
@@ -1790,7 +1771,7 @@ impl Board {
         c.append(&kit::heading(
             "AGENT ASKING",
             Some(elapsed.upcast_ref()),
-            Some(KTone::Caution),
+            Some(Status::Caution),
         ));
         let who = if a.requester.is_empty() {
             "An agent"
@@ -1803,7 +1784,7 @@ impl Board {
                 Mark::Warn,
                 "Sign in to the network portal first",
                 "portal",
-                Some(KTone::Burn),
+                Some(Status::Burn),
             ));
         }
         if !a.command.is_empty() {
@@ -2048,7 +2029,7 @@ impl Board {
     fn profile_card(self: &Rc<Self>, s: &Snapshot, p: &ProfileView) -> gtk::Box {
         let degraded = p.phase == Phase::Held && p.health.degraded();
         let ptone = if degraded {
-            KTone::Caution
+            Status::Caution
         } else {
             phase_tone(p.phase)
         };
@@ -2070,7 +2051,7 @@ impl Board {
         } else {
             p.phase.label().to_uppercase()
         };
-        let phase_pill = kit::badge(&phase_txt, ptone);
+        let phase_pill = kit::badge(&phase_txt, Some(ptone));
         c.append(&kit::heading(
             &name,
             Some(phase_pill.upcast_ref()),
@@ -2078,7 +2059,7 @@ impl Board {
         ));
 
         if let Some(text) = view::headline(p, tablet_core::now()) {
-            let big = kit::label(&text, &["big", ptone.class()]);
+            let big = kit::label(&text, &["big", kit::tone_class(Some(ptone))]);
             let view = p.clone();
             self.tickers.borrow_mut().push(Ticker {
                 label: big.clone(),
@@ -2134,17 +2115,17 @@ impl Board {
                 chips.push(
                     kit::badge(
                         &txt,
-                        if p.phase.up() {
-                            KTone::Frost
+                        Some(if p.phase.up() {
+                            Status::Frost
                         } else {
-                            KTone::Idle
-                        },
+                            Status::Idle
+                        }),
                     )
                     .upcast(),
                 );
             }
             if p.checks.as_ref().is_some_and(|ch| ch.dns_applied) {
-                chips.push(kit::badge("apply_dns \u{2713}", KTone::Go).upcast());
+                chips.push(kit::badge("apply_dns \u{2713}", Some(Status::Go)).upcast());
             }
             if !chips.is_empty() {
                 c.append(&kit::badge_row(chips));
@@ -2154,7 +2135,7 @@ impl Board {
         if let Some(r) = &p.reason
             && p.phase != Phase::Held
         {
-            c.append(&wrapped(r, &["reason", ptone.class()]));
+            c.append(&wrapped(r, &["reason", kit::tone_class(Some(ptone))]));
         }
         if p.phase == Phase::SignIn && !p.signin_page {
             c.append(&wrapped(
@@ -2247,7 +2228,7 @@ impl Board {
                     Mark::Warn,
                     format!("server silent {}", span(q)),
                     "stale".to_string(),
-                    Some(KTone::Caution),
+                    Some(Status::Caution),
                 ),
                 (None, Some((_, n, f, dns_ok))) if n > 0 && f == 0 => (
                     Mark::Ok,
@@ -2257,13 +2238,13 @@ impl Board {
                     } else {
                         "DNS issue".into()
                     },
-                    Some(if dns_ok { KTone::Go } else { KTone::Caution }),
+                    Some(if dns_ok { Status::Go } else { Status::Caution }),
                 ),
                 (None, Some((_, n, f, _))) if n > 0 => (
                     Mark::Fail,
                     format!("{}/{n} probes ok ({f} failed)", n - f),
                     "degraded".into(),
-                    Some(KTone::Stop),
+                    Some(Status::Stop),
                 ),
                 _ => (Mark::Note, "not checked yet".into(), String::new(), None),
             };
@@ -2457,7 +2438,7 @@ impl Board {
                         if ch.dns_applied {
                             c.append(&kit::badge_row([kit::badge(
                                 "apply_dns \u{2713}",
-                                KTone::Go,
+                                Some(Status::Go),
                             )
                             .upcast()]));
                         }
@@ -2496,15 +2477,15 @@ impl Board {
                             _ => "idle".into(),
                         },
                         match (p.silent_for, p.phase) {
-                            (Some(_), _) => Some(KTone::Stop),
-                            (None, Phase::Held) => Some(KTone::Go),
+                            (Some(_), _) => Some(Status::Stop),
+                            (None, Phase::Held) => Some(Status::Go),
                             _ => None,
                         },
                     ),
                     (
                         "Keepalive / reconn",
                         format!("{kt} / {rc}"),
-                        (kt > 0).then_some(KTone::Caution),
+                        (kt > 0).then_some(Status::Caution),
                     ),
                 ];
                 c.append(&kit::kv(&rows));
@@ -2513,7 +2494,7 @@ impl Board {
                         if p.phase.up() { Mark::Note } else { Mark::Fail },
                         "server refused a sign-in",
                         "AUTH_FAILED",
-                        Some(KTone::Stop),
+                        Some(Status::Stop),
                     ));
                 }
             }
@@ -2553,20 +2534,20 @@ impl Board {
     fn render_doctor(self: &Rc<Self>, s: &Snapshot) {
         let d = &s.doctor;
         let (state, tone, emphasis) = if d.unsupported.is_some() {
-            ("NO DRIVER", KTone::Idle, Emphasis::Quiet)
+            ("NO DRIVER", Status::Idle, Emphasis::Quiet)
         } else if d.not_installed {
-            ("NOT FOUND", KTone::Stop, Emphasis::Tint)
+            ("NOT FOUND", Status::Stop, Emphasis::Tint)
         } else if d.broken() {
-            ("BROKEN", KTone::Stop, Emphasis::Tint)
+            ("BROKEN", Status::Stop, Emphasis::Tint)
         } else if !d.outdated.is_empty() {
-            ("OUTDATED", KTone::Caution, Emphasis::Tint)
+            ("OUTDATED", Status::Caution, Emphasis::Tint)
         } else if d.checked == 0 {
-            ("NOT CHECKED", KTone::Idle, Emphasis::Quiet)
+            ("NOT CHECKED", Status::Idle, Emphasis::Quiet)
         } else {
-            ("FINE", KTone::Go, Emphasis::Quiet)
+            ("FINE", Status::Go, Emphasis::Quiet)
         };
         let c = kit::card(Some(tone), emphasis);
-        let pill = kit::badge(state, tone);
+        let pill = kit::badge(state, Some(tone));
         c.append(&kit::heading("OPENVPN3", Some(pill.upcast_ref()), None));
         c.append(&wrapped(&d.summary(), &[]));
         if d.at > 0.0 {
@@ -2577,7 +2558,7 @@ impl Board {
         }
         for (bin, lib) in &d.missing {
             let short = bin.rsplit('/').next().unwrap_or(bin);
-            c.append(&kit::mark_row(Mark::Fail, lib, short, Some(KTone::Stop)));
+            c.append(&kit::mark_row(Mark::Fail, lib, short, Some(Status::Stop)));
         }
         if d.broken() {
             c.append(&wrapped(
@@ -2590,7 +2571,7 @@ impl Board {
                 Mark::Warn,
                 svc,
                 "old binary",
-                Some(KTone::Caution),
+                Some(Status::Caution),
             ));
         }
         if !d.outdated.is_empty() {
@@ -2617,7 +2598,7 @@ impl Board {
         let cfgc = kit::card(None, Emphasis::Quiet);
         cfgc.append(&kit::heading("SETUP", None, None));
         match &s.config_error {
-            Some(e) => cfgc.append(&kit::mark_row(Mark::Fail, e, "config", Some(KTone::Stop))),
+            Some(e) => cfgc.append(&kit::mark_row(Mark::Fail, e, "config", Some(Status::Stop))),
             None => cfgc.append(&kit::mark_row(
                 Mark::Ok,
                 &format!(
@@ -2646,7 +2627,7 @@ impl Board {
 
     fn render_history(&self, s: &Snapshot) {
         let c = kit::card(None, Emphasis::Quiet);
-        let badge = kit::badge("NEWEST FIRST", KTone::Idle);
+        let badge = kit::badge("NEWEST FIRST", Some(Status::Idle));
         c.append(&kit::heading(
             "WHAT HAPPENED",
             Some(badge.upcast_ref()),
@@ -2664,13 +2645,13 @@ impl Board {
             }
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 7);
             let tone = match e.what.as_str() {
-                "recovered" | "repaired" => KTone::Go,
-                "connected" | "reconnected" => KTone::Frost,
-                "stale" | "failed" | "dropped" | "broken" => KTone::Stop,
-                "reconnecting" | "signin" => KTone::Caution,
-                _ => KTone::Idle,
+                "recovered" | "repaired" => Status::Go,
+                "connected" | "reconnected" => Status::Frost,
+                "stale" | "failed" | "dropped" | "broken" => Status::Stop,
+                "reconnecting" | "signin" => Status::Caution,
+                _ => Status::Idle,
             };
-            let dot = kit::label(DOT, &["k-mark", tone.class()]);
+            let dot = kit::label(DOT, &["k-mark", kit::tone_class(Some(tone))]);
             dot.set_valign(gtk::Align::Center);
             row.append(&dot);
             let who = if e.profile.is_empty() {
@@ -2680,7 +2661,7 @@ impl Board {
             };
             let w = kit::label(
                 &format!("{who} {}", tablet_core::text::happened(&e.what)),
-                &["what", tone.class()],
+                &["what", kit::tone_class(Some(tone))],
             );
             w.set_hexpand(true);
             row.append(&w);
@@ -2770,6 +2751,15 @@ fn signature(s: &Snapshot, tab: Tab) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stylesheet_has_no_hex_colors() {
+        assert_eq!(
+            bar_anchor::kit::has_hex_color(include_str!("style.css")),
+            None,
+            "style.css must use only @ba_* tokens"
+        );
+    }
 
     #[test]
     fn hidden_reopen_resets_heard_without_flashing_offline() {
@@ -3102,7 +3092,7 @@ mod tests {
                 snapshot: Box::new(off_snap),
             }));
             pump(30);
-            let sw = board.wifi_radio.borrow().as_ref().unwrap().0.clone();
+            let sw = board.wifi_radio.borrow().as_ref().unwrap().switch().clone();
             assert!(
                 !sw.state() && !sw.is_active(),
                 "radio switch must sync powered=false while AP form is open"
@@ -3320,44 +3310,42 @@ mod tests {
                 snapshot: Box::new(stress),
             }));
 
-            fn check_font_floor(root: &gtk::Widget, tab: Tab) {
-                if !root.is_visible() {
-                    return;
-                }
-                if let Some(l) = root.downcast_ref::<gtk::Label>()
-                    && !l.text().is_empty()
-                    && let Some(fd) = l.pango_context().font_description()
-                {
-                    let raw = fd.size() as f64 / gtk::pango::SCALE as f64;
-                    let px = if fd.is_size_absolute() {
-                        raw
-                    } else {
-                        raw * 96.0 / 72.0
-                    };
-                    assert!(
-                        px >= 10.4,
-                        "tab {tab:?}: label {:?} resolved to {px:.2}px (< 10.4px floor)",
-                        l.text()
+            let base_w = board.cfg.borrow().drawer.width;
+            let display = gtk::gdk::Display::default().expect("display");
+            for (scale_name, scale) in [
+                ("default", bar_anchor::config::Scale::Default),
+                ("large", bar_anchor::config::Scale::Large),
+            ] {
+                let bcfg = bar_anchor::config::Config {
+                    scale,
+                    ..bar_anchor::config::Config::default()
+                };
+                let prov = gtk::CssProvider::new();
+                let is_large = matches!(scale, bar_anchor::config::Scale::Large);
+                if is_large {
+                    prov.load_from_string(&bar_anchor::look::base_css_for(&bcfg));
+                    gtk::style_context_add_provider_for_display(
+                        &display,
+                        &prov,
+                        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
                     );
+                    board.drawer().window().add_css_class("scale-large");
                 }
-                let mut c = root.first_child();
-                while let Some(ch) = c {
-                    check_font_floor(&ch, tab);
-                    c = ch.next_sibling();
+                let cap = bcfg.effective_width(base_w).round() as i32;
+                let floor = bar_anchor::kit::DEFAULT_FONT_FLOOR_PX * scale.factor();
+                for tab in Tab::ALL {
+                    board.set_tab(tab);
+                    board.built.borrow_mut().clear();
+                    board.render();
+                    pump(50);
+                    let ctx = format!("{scale_name}/{tab:?}");
+                    bar_anchor::kit::assert_width_fit(&board.panel, cap, &ctx);
+                    bar_anchor::kit::assert_font_floor(&board.panel, floor, &ctx);
                 }
-            }
-            let cap = (board.cfg.borrow().drawer.width as i32).max(400);
-            for tab in Tab::ALL {
-                board.set_tab(tab);
-                board.built.borrow_mut().clear();
-                board.render();
-                pump(50);
-                let (min_w, _, _, _) = board.panel.measure(gtk::Orientation::Horizontal, -1);
-                assert!(
-                    min_w <= cap,
-                    "tab {tab:?}: panel min width {min_w}px exceeded cap {cap}px"
-                );
-                check_font_floor(board.panel.upcast_ref(), tab);
+                if is_large {
+                    board.drawer().window().remove_css_class("scale-large");
+                    gtk::style_context_remove_provider_for_display(&display, &prov);
+                }
             }
 
             // 7. S1 + S2: radio switch requires settle + press-again for off,
@@ -3372,7 +3360,7 @@ mod tests {
                 .expect("wifi:radio is Switch");
             assert!(radio.grab_focus());
             assert!(
-                board.activatable_focused(),
+                bar_anchor::keys::activatable_focused(board.drawer().window()),
                 "focused Switch must block drawer primary Enter"
             );
             assert!(

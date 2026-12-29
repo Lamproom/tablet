@@ -1,14 +1,15 @@
 //! Unified network drawer views for `tablet-board`, built from the
-//! domain-agnostic `crate::kit` primitives (`k-*` classes over `@ba_*` tokens
+//! shared `bar_anchor::kit` primitives (`k-*` classes over `@ba_*` tokens
 //! and `bar_anchor::look::Ink`): captive portal banner, Ethernet/Wi-Fi link
 //! cards, 2-line Wi-Fi picker with inline `PasswordEntry`, hybrid Pango+Cairo
 //! split-tunnel topology map, urgency-ordered Checks matrix, interactive
 //! `tablet why` trace card, and Doctor stack card.
 
 use crate::drawer::Board;
-use crate::kit::{self, Emphasis, FlowEdge, Mark, Tone};
+use bar_anchor::kit::{self, Emphasis, FlowEdge, Mark};
+use bar_anchor::look::Ink;
+use bar_anchor::widgets::Status;
 use gtk::prelude::*;
-use std::cell::RefCell;
 use std::rc::Rc;
 use tablet_core::config::Config;
 use tablet_core::model::{Phase, Snapshot};
@@ -20,15 +21,78 @@ use tablet_core::route::TraceReport;
 use tablet_core::text::{bytes, hhmm};
 use tablet_core::view::{self, CardTone};
 
-fn map_tone(t: CardTone) -> Tone {
+fn map_tone(t: CardTone) -> Status {
     match t {
-        CardTone::Go => Tone::Go,
-        CardTone::Caution => Tone::Caution,
-        CardTone::Burn => Tone::Burn,
-        CardTone::Stop => Tone::Stop,
-        CardTone::Frost => Tone::Frost,
-        CardTone::Idle => Tone::Idle,
+        CardTone::Go => Status::Go,
+        CardTone::Caution => Status::Caution,
+        CardTone::Burn => Status::Burn,
+        CardTone::Stop => Status::Stop,
+        CardTone::Frost => Status::Frost,
+        CardTone::Idle => Status::Idle,
     }
+}
+
+/// Crisp 3-arc Cairo Wi-Fi signal-strength glyph colored from `Ink::of(area)`.
+fn wifi_signal(rssi_dbm: i32, tone: Status, portal: bool) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.set_content_width(18);
+    area.set_content_height(15);
+    area.set_valign(gtk::Align::Center);
+    area.set_accessible_role(gtk::AccessibleRole::Img);
+    let bars = if rssi_dbm >= -55 {
+        3
+    } else if rssi_dbm >= -68 {
+        2
+    } else if rssi_dbm >= -80 {
+        1
+    } else {
+        0
+    };
+    let desc = if portal {
+        format!("Wi-Fi signal {bars} of 3 bars, {rssi_dbm} dBm, captive portal")
+    } else {
+        format!("Wi-Fi signal {bars} of 3 bars, {rssi_dbm} dBm")
+    };
+    area.update_property(&[gtk::accessible::Property::Label(&desc)]);
+    area.set_draw_func(move |area, cr, w, h| {
+        let ink = Ink::of(area);
+        let lit = if portal {
+            ink.burn
+        } else {
+            tone.mark_ink(&ink)
+        };
+        let dim = ink.border;
+        let cx = w as f64 * 0.5;
+        let cy = h as f64 - 2.4;
+        let a0 = -std::f64::consts::FRAC_PI_4 * 3.0;
+        let a1 = -std::f64::consts::FRAC_PI_4;
+
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_width(1.65);
+
+        for (i, r) in [(1, 4.1), (2, 7.2), (3, 10.3)] {
+            let (col, alpha) = if bars >= i { (lit, 0.96) } else { (dim, 0.45) };
+            cr.set_source_rgba(col.0, col.1, col.2, alpha);
+            cr.new_sub_path();
+            cr.arc(cx, cy, r, a0, a1);
+            let _ = cr.stroke();
+        }
+        let (dot_col, dot_alpha) = if bars > 0 || portal {
+            (lit, 0.98)
+        } else {
+            (dim, 0.65)
+        };
+        cr.set_source_rgba(dot_col.0, dot_col.1, dot_col.2, dot_alpha);
+        cr.arc(cx, cy, 1.35, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+
+        if portal {
+            cr.set_source_rgba(ink.burn.0, ink.burn.1, ink.burn.2, 0.98);
+            cr.arc(w as f64 - 2.6, 2.8, 2.1, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        }
+    });
+    area
 }
 
 /// Captive portal card shown at the top of `Now` when a portal intercepts traffic.
@@ -38,12 +102,12 @@ pub fn portal_card(d: &Rc<Board>, s: &Snapshot) -> Option<gtk::Box> {
     let PortalState::Captive { portal_host } = &lan.portal else {
         return None;
     };
-    let c = kit::card(Some(Tone::Burn), Emphasis::Tint);
-    let badge = kit::badge("SIGN IN REQUIRED", Tone::Burn);
+    let c = kit::card(Some(Status::Burn), Emphasis::Tint);
+    let badge = kit::badge("SIGN IN REQUIRED", Some(Status::Burn));
     c.append(&kit::heading(
         "CAPTIVE PORTAL",
         Some(badge.upcast_ref()),
-        Some(Tone::Burn),
+        Some(Status::Burn),
     ));
     c.append(&kit::wrapped(
         &format!("Network check was redirected to {portal_host}."),
@@ -115,7 +179,7 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
             Some(drv) => format!("ETHERNET \u{b7} {}", drv.to_uppercase()),
             None => "ETHERNET".into(),
         };
-        let badge = kit::badge(&badge_txt, tone);
+        let badge = kit::badge(&badge_txt, Some(tone));
         c.append(&kit::heading(&kicker, Some(badge.upcast_ref()), Some(tone)));
 
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -233,7 +297,7 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
             (CardTone::Go, Some(rssi)) => format!("{status_lbl} \u{b7} {rssi} dBm"),
             _ => status_lbl.to_string(),
         };
-        let badge = kit::badge(&badge_txt, tone);
+        let badge = kit::badge(&badge_txt, Some(tone));
         c.append(&kit::heading(
             &format!("WI-FI \u{b7} {}", w.backend.to_uppercase()),
             Some(badge.upcast_ref()),
@@ -247,7 +311,7 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
                     .lan
                     .as_ref()
                     .is_some_and(|l| l.portal.is_captive());
-            let sig = kit::wifi_signal(w.active_rssi.unwrap_or(-70), tone, portal);
+            let sig = wifi_signal(w.active_rssi.unwrap_or(-70), tone, portal);
             mid.append(&sig);
             let t = kit::ellipsized(
                 ssid,
@@ -257,7 +321,7 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
             t.set_hexpand(true);
             mid.append(&t);
             if let Some(band) = w.active_band.as_deref() {
-                mid.append(&kit::badge(band, Tone::Idle));
+                mid.append(&kit::badge(band, Some(Status::Idle)));
             }
         } else {
             let line = if w.backend == "none" {
@@ -312,7 +376,7 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
         strip.add_css_class("k-strip");
         let dev = s.network.default_device.as_deref().unwrap_or("link");
         let outside_count: usize = cfg.profiles.iter().map(|p| p.outside.len()).sum();
-        let pill = kit::badge("EGRESS", Tone::Idle);
+        let pill = kit::badge("EGRESS", Some(Status::Idle));
         pill.set_valign(gtk::Align::Center);
         strip.append(&pill);
         let msg = if outside_count > 0 {
@@ -335,12 +399,12 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
     let w = &s.network.wifi;
     if w.backend == "none" {
         d.clear_wifi_state_quiet();
-        let c = kit::card(Some(Tone::Idle), Emphasis::Quiet);
-        let badge = kit::badge("UNAVAILABLE", Tone::Idle);
+        let c = kit::card(Some(Status::Idle), Emphasis::Quiet);
+        let badge = kit::badge("UNAVAILABLE", Some(Status::Idle));
         c.append(&kit::heading(
             "WI-FI BACKEND",
             Some(badge.upcast_ref()),
-            Some(Tone::Idle),
+            Some(Status::Idle),
         ));
         c.append(&kit::wrapped(
             "No Wi-Fi control daemon is running. Install and start iwd (for systemd-networkd) or NetworkManager to scan and join networks from Tablet.",
@@ -355,7 +419,7 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
     bar.add_css_class("k-radio-bar");
     let dev = w.device.as_deref().unwrap_or("wlan");
     let online = d.is_online();
-    let (sw_row, radio_sw, sw_guard) = kit::switch_row(
+    let (sw_row, radio_handle) = kit::switch_row(
         "wifi:radio",
         dev,
         Some(&format!("({})", w.backend)),
@@ -363,7 +427,9 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
         online,
         {
             let d = d.clone();
-            move |want| d.toggle_wifi_radio(want)
+            move |want| {
+                d.toggle_wifi_radio(want);
+            }
         },
     );
     d.register_drawn("wifi:radio");
@@ -387,11 +453,11 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
     // Hidden network join form lives above the filter so filtering never tears it down.
     if d.wifi_hidden_open() {
         let hc = kit::card(None, Emphasis::Selected);
-        let badge = kit::badge("HIDDEN", Tone::Frost);
+        let badge = kit::badge("HIDDEN", Some(Status::Frost));
         hc.append(&kit::heading(
             "JOIN HIDDEN NETWORK",
             Some(badge.upcast_ref()),
-            Some(Tone::Frost),
+            Some(Status::Frost),
         ));
         let ssid_in = gtk::Entry::new();
         ssid_in.set_placeholder_text(Some("Network name (SSID)"));
@@ -502,7 +568,7 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
     filter_entry.set_placeholder_text(Some("Filter networks..."));
     filter_entry.set_hexpand(true);
     filter_entry.set_text(&d.wifi_filter());
-    let count_badge = kit::badge("0 found", Tone::Idle);
+    let count_badge = kit::badge("0 found", Some(Status::Idle));
     filter_row.append(&filter_entry);
     filter_row.append(&count_badge);
     let list_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -529,7 +595,7 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
     content.append(&list_box);
     populate_wifi_list(d, &list_box, &count_badge, s);
     let _ = d.take_wifi_focus_form();
-    d.set_wifi_widgets(list_box, radio_sw, sw_guard, count_badge, filter_entry);
+    d.set_wifi_widgets(list_box, radio_handle, count_badge, filter_entry);
 }
 
 /// Refreshes the Wi-Fi radio switch, match count, and network list in place
@@ -564,7 +630,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
         if selected.is_some() {
             d.clear_wifi_selected_quiet();
         }
-        let c = kit::card(Some(Tone::Idle), Emphasis::Quiet);
+        let c = kit::card(Some(Status::Idle), Emphasis::Quiet);
         let empty_msg = if !w.powered {
             "Wi-Fi radio is off.".into()
         } else if !filter.is_empty() {
@@ -601,7 +667,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
             };
             let c = kit::card(Some(tone), emphasis);
             let top = gtk::Box::new(gtk::Orientation::Horizontal, 7);
-            top.append(&kit::wifi_signal(net.rssi_dbm, tone, portal));
+            top.append(&wifi_signal(net.rssi_dbm, tone, portal));
             let title = kit::ellipsized(
                 &net.ssid,
                 &["card-title", "mono"],
@@ -612,20 +678,20 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
             let pct = rssi_to_pct(net.rssi_dbm);
             top.append(&kit::label(
                 &format!("{} dBm ({pct}%)", net.rssi_dbm),
-                &["k-row-val", "num", tone.class()],
+                &["k-row-val", "num", kit::tone_class(Some(tone))],
             ));
             c.append(&top);
 
-            let mut badges: Vec<gtk::Widget> = vec![kit::badge(status_txt, tone).upcast()];
+            let mut badges: Vec<gtk::Widget> = vec![kit::badge(status_txt, Some(tone)).upcast()];
             if !net.band.is_empty() {
-                badges.push(kit::badge(&net.band, Tone::Frost).upcast());
+                badges.push(kit::badge(&net.band, Some(Status::Frost)).upcast());
             }
-            badges.push(kit::badge(net.security.label(), Tone::Plain).upcast());
+            badges.push(kit::badge(net.security.label(), None).upcast());
             if let Some(rate) = w.active_rate_mbps {
-                badges.push(kit::badge(&format!("{rate} Mb/s"), Tone::Idle).upcast());
+                badges.push(kit::badge(&format!("{rate} Mb/s"), Some(Status::Idle)).upcast());
             }
             if net.auto_connect {
-                badges.push(kit::badge("Auto", Tone::Go).upcast());
+                badges.push(kit::badge("Auto", Some(Status::Go)).upcast());
             }
             c.append(&kit::badge_row(badges));
 
@@ -657,7 +723,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
             rendered_selected = true;
             let c = kit::card(None, Emphasis::Selected);
             let top = gtk::Box::new(gtk::Orientation::Horizontal, 7);
-            top.append(&kit::wifi_signal(net.rssi_dbm, Tone::Frost, net.portal));
+            top.append(&wifi_signal(net.rssi_dbm, Status::Frost, net.portal));
             let title = kit::ellipsized(
                 &net.ssid,
                 &["card-title", "mono"],
@@ -673,13 +739,13 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
 
             let mut badges: Vec<gtk::Widget> = vec![];
             if !net.band.is_empty() {
-                badges.push(kit::badge(&net.band, Tone::Frost).upcast());
+                badges.push(kit::badge(&net.band, Some(Status::Frost)).upcast());
             }
-            badges.push(kit::badge(net.security.label(), Tone::Plain).upcast());
+            badges.push(kit::badge(net.security.label(), None).upcast());
             if net.saved {
-                badges.push(kit::badge("Saved", Tone::Go).upcast());
+                badges.push(kit::badge("Saved", Some(Status::Go)).upcast());
             } else if net.security != WifiSecurity::Open {
-                badges.push(kit::badge("Passphrase required", Tone::Caution).upcast());
+                badges.push(kit::badge("Passphrase required", Some(Status::Caution)).upcast());
             }
             c.append(&kit::badge_row(badges));
 
@@ -804,23 +870,23 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
             }
         } else {
             let lead_tone = if net.portal {
-                Tone::Burn
+                Status::Burn
             } else if net.rssi_dbm >= -60 {
-                Tone::Go
+                Status::Go
             } else {
-                Tone::Idle
+                Status::Idle
             };
-            let sig = kit::wifi_signal(net.rssi_dbm, lead_tone, net.portal);
+            let sig = wifi_signal(net.rssi_dbm, lead_tone, net.portal);
             let mut badges: Vec<gtk::Widget> = vec![];
             if !net.band.is_empty() {
-                badges.push(kit::badge(&net.band, Tone::Idle).upcast());
+                badges.push(kit::badge(&net.band, Some(Status::Idle)).upcast());
             }
-            badges.push(kit::badge(net.security.label(), Tone::Plain).upcast());
+            badges.push(kit::badge(net.security.label(), None).upcast());
             if net.saved {
-                badges.push(kit::badge("Saved", Tone::Go).upcast());
+                badges.push(kit::badge("Saved", Some(Status::Go)).upcast());
             }
             if net.portal {
-                badges.push(kit::badge("PORTAL", Tone::Burn).upcast());
+                badges.push(kit::badge("PORTAL", Some(Status::Burn)).upcast());
             }
 
             let direct_join = net.saved || net.security == WifiSecurity::Open;
@@ -878,7 +944,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                 badges,
                 Some(&action_top),
                 forget_bot.as_ref(),
-                net.portal.then_some(Tone::Burn),
+                net.portal.then_some(Status::Burn),
                 Some(&action_group),
             );
             content.append(&row);
@@ -898,25 +964,6 @@ fn security_slug(sec: WifiSecurity) -> &'static str {
     }
 }
 
-fn map_node(title: &str, sub: &str, tone: Tone, dashed: bool) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Vertical, 1);
-    b.add_css_class("k-map-node");
-    b.add_css_class(if dashed {
-        Tone::Idle.class()
-    } else {
-        tone.class()
-    });
-    let t = kit::ellipsized(
-        title,
-        &["k-map-title", "mono", tone.class()],
-        gtk::pango::EllipsizeMode::End,
-    );
-    let s = kit::ellipsized(sub, &["k-map-sub", "mono"], gtk::pango::EllipsizeMode::End);
-    b.append(&t);
-    b.append(&s);
-    b
-}
-
 /// Renders the `Map` tab: hybrid Pango+Cairo 3-column split-tunnel topology,
 /// dynamic-badge ISP egress strip, peer-matched RTT card, and aligned route grid.
 pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config) {
@@ -924,35 +971,23 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
     well.add_css_class("k-map-well");
 
     let cols = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-    let make_col = |title: &str| {
-        let wrap = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        wrap.set_hexpand(true);
-        let h = kit::label(title, &["k-map-col-hdr"]);
-        h.set_xalign(0.0);
-        let inner = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        inner.set_vexpand(true);
-        inner.set_valign(gtk::Align::Center);
-        wrap.append(&h);
-        wrap.append(&inner);
-        (wrap, inner)
-    };
-    let (left_wrap, left_col) = make_col("HOST");
-    let (mid_wrap, mid_col) = make_col("INTERFACES");
-    let (right_wrap, right_col) = make_col("DESTINATIONS");
+    let (left_wrap, left_col) = kit::flow_column("HOST");
+    let (mid_wrap, mid_col) = kit::flow_column("INTERFACES");
+    let (right_wrap, right_col) = kit::flow_column("DESTINATIONS");
 
     let mode = if s.network.resolver.mode.is_empty() {
         "resolver"
     } else {
         &s.network.resolver.mode
     };
-    let host_node = map_node(
+    let host_node = kit::flow_node(
         "HOST",
         &format!(
             "{mode} \u{b7} {}L/{}R",
             s.network.links.len(),
             s.network.routes.len()
         ),
-        Tone::Frost,
+        Some(Status::Frost),
         false,
     );
     left_col.append(&host_node);
@@ -973,13 +1008,13 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
     let shown: Vec<&LinkView> = links_sorted.iter().take(4).copied().collect();
     let hidden_count = links_sorted.len().saturating_sub(shown.len());
 
-    let edges: Rc<RefCell<Vec<FlowEdge>>> = Rc::new(RefCell::new(vec![]));
+    let mut edges: Vec<FlowEdge> = vec![];
     let mut default_node: Option<gtk::Widget> = None;
-    let mut tunnel_nodes: Vec<(&LinkView, gtk::Widget, Tone)> = vec![];
+    let mut tunnel_nodes: Vec<(&LinkView, gtk::Widget, Status)> = vec![];
 
     for link in &shown {
         let (tone, dashed) = if !link.carrier {
-            (Tone::Idle, true)
+            (Status::Idle, true)
         } else if link.kind == LinkKind::Ethernet {
             (
                 map_tone(view::ethernet_tone(
@@ -1006,7 +1041,7 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
             });
             let ttone = match prof {
                 Some(p) if matches!(p.phase, Phase::Failed | Phase::Dropped | Phase::Stale) => {
-                    Tone::Stop
+                    Status::Stop
                 }
                 Some(p)
                     if p.health.degraded()
@@ -1015,15 +1050,15 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
                             Phase::SignIn | Phase::Starting | Phase::Reconnecting
                         ) =>
                 {
-                    Tone::Caution
+                    Status::Caution
                 }
-                _ => Tone::Frost,
+                _ => Status::Frost,
             };
             (ttone, false)
         } else if link.degraded_speed {
-            (Tone::Caution, false)
+            (Status::Caution, false)
         } else {
-            (Tone::Go, false)
+            (Status::Go, false)
         };
         let detail = if !link.carrier {
             "standby".to_string()
@@ -1034,13 +1069,13 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
         } else {
             "no route".to_string()
         };
-        let node = map_node(&link.name, &detail, tone, dashed);
+        let node = kit::flow_node(&link.name, &detail, Some(tone), dashed);
         let nw = node.clone().upcast::<gtk::Widget>();
-        edges.borrow_mut().push(FlowEdge {
+        edges.push(FlowEdge {
             from: host_node.clone().upcast(),
             to: nw.clone(),
             from_y_frac: 0.5,
-            tone,
+            tone: Some(tone),
             dashed,
             arrow: false,
         });
@@ -1052,10 +1087,10 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
         mid_col.append(&node);
     }
     if hidden_count > 0 {
-        let more = map_node(
+        let more = kit::flow_node(
             &format!("+{hidden_count} more"),
             "collapsed",
-            Tone::Idle,
+            Some(Status::Idle),
             true,
         );
         mid_col.append(&more);
@@ -1064,16 +1099,16 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
     // Separate destinations: LAN, ISP Egress, and one card per active tunnel (zero overlap).
     if let Some(def_w) = &default_node {
         let (lan_tone, lan_sub) = match s.network.lan.as_ref() {
-            Some(l) if l.portal.is_captive() => (Tone::Burn, "sign in req".to_string()),
+            Some(l) if l.portal.is_captive() => (Status::Burn, "sign in req".to_string()),
             Some(l)
                 if l.failed() > 0
                     || l.dns_ok == Some(false)
                     || matches!(l.portal, PortalState::Suspected) =>
             {
-                (Tone::Caution, "degraded".to_string())
+                (Status::Caution, "degraded".to_string())
             }
             _ => (
-                Tone::Go,
+                Status::Go,
                 s.network
                     .default_gateway
                     .as_deref()
@@ -1081,12 +1116,12 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
                     .unwrap_or_else(|| "local subnet".into()),
             ),
         };
-        let lan_node = map_node("LAN", &lan_sub, lan_tone, false);
-        edges.borrow_mut().push(FlowEdge {
+        let lan_node = kit::flow_node("LAN", &lan_sub, Some(lan_tone), false);
+        edges.push(FlowEdge {
             from: def_w.clone(),
             to: lan_node.clone().upcast(),
             from_y_frac: 0.35,
-            tone: lan_tone,
+            tone: Some(lan_tone),
             dashed: false,
             arrow: true,
         });
@@ -1094,7 +1129,7 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
 
         let outside_n: usize = cfg.profiles.iter().map(|p| p.outside.len()).sum();
         let captive = s.network.is_captive();
-        let isp_tone = if captive { Tone::Burn } else { Tone::Plain };
+        let isp_tone = if captive { Some(Status::Burn) } else { None };
         let isp_sub = if captive {
             "portal blocked".into()
         } else if outside_n > 0 {
@@ -1102,8 +1137,8 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
         } else {
             "0.0/0 non-VPN".into()
         };
-        let isp_node = map_node("ISP EGRESS", &isp_sub, isp_tone, false);
-        edges.borrow_mut().push(FlowEdge {
+        let isp_node = kit::flow_node("ISP EGRESS", &isp_sub, isp_tone, false);
+        edges.push(FlowEdge {
             from: def_w.clone(),
             to: isp_node.clone().upcast(),
             from_y_frac: 0.65,
@@ -1123,9 +1158,9 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
         let title = prof
             .map(|p| format!("VPN {}", p.name))
             .unwrap_or_else(|| format!("VPN {}", link.name));
-        let zones = if ttone == Tone::Stop {
+        let zones = if ttone == Status::Stop {
             "failing".into()
-        } else if ttone == Tone::Caution {
+        } else if ttone == Status::Caution {
             "degraded".into()
         } else {
             prof.and_then(|p| cfg.profile(&p.name))
@@ -1141,19 +1176,24 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
                 })
                 .unwrap_or_else(|| "split tunnel".into())
         };
-        let vpn_node = map_node(&title, &zones, ttone, false);
-        edges.borrow_mut().push(FlowEdge {
+        let vpn_node = kit::flow_node(&title, &zones, Some(ttone), false);
+        edges.push(FlowEdge {
             from: tw,
             to: vpn_node.clone().upcast(),
             from_y_frac: 0.5,
-            tone: ttone,
+            tone: Some(ttone),
             dashed: false,
             arrow: true,
         });
         right_col.append(&vpn_node);
     }
     if right_col.first_child().is_none() {
-        right_col.append(&map_node("OFFLINE", "no active route", Tone::Stop, true));
+        right_col.append(&kit::flow_node(
+            "OFFLINE",
+            "no active route",
+            Some(Status::Stop),
+            true,
+        ));
     }
 
     cols.append(&left_wrap);
@@ -1168,42 +1208,42 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
         mut has_stop,
         mut has_dashed,
     ) = (false, false, false, false, false, false, false);
-    for e in edges.borrow().iter() {
+    for e in &edges {
         if e.dashed {
             has_dashed = true;
         } else {
             match e.tone {
-                Tone::Go => has_go = true,
-                Tone::Frost => has_frost = true,
-                Tone::Plain => has_plain = true,
-                Tone::Caution => has_caution = true,
-                Tone::Burn => has_burn = true,
-                Tone::Stop => has_stop = true,
+                Some(Status::Go) => has_go = true,
+                Some(Status::Frost) => has_frost = true,
+                None => has_plain = true,
+                Some(Status::Caution) => has_caution = true,
+                Some(Status::Burn) => has_burn = true,
+                Some(Status::Stop) => has_stop = true,
                 _ => {}
             }
         }
     }
-    let mut legend_items: Vec<(&str, Tone, bool)> = vec![];
+    let mut legend_items: Vec<(&str, Option<Status>, bool)> = vec![];
     if has_go {
-        legend_items.push(("Link ok", Tone::Go, false));
+        legend_items.push(("Link ok", Some(Status::Go), false));
     }
     if has_frost {
-        legend_items.push(("VPN ok", Tone::Frost, false));
+        legend_items.push(("VPN ok", Some(Status::Frost), false));
     }
     if has_plain {
-        legend_items.push(("ISP egress", Tone::Plain, false));
+        legend_items.push(("ISP egress", None, false));
     }
     if has_caution {
-        legend_items.push(("Degraded", Tone::Caution, false));
+        legend_items.push(("Degraded", Some(Status::Caution), false));
     }
     if has_burn {
-        legend_items.push(("Portal", Tone::Burn, false));
+        legend_items.push(("Portal", Some(Status::Burn), false));
     }
     if has_stop {
-        legend_items.push(("Failing", Tone::Stop, false));
+        legend_items.push(("Failing", Some(Status::Stop), false));
     }
     if has_dashed {
-        legend_items.push(("Standby", Tone::Idle, true));
+        legend_items.push(("Standby", Some(Status::Idle), true));
     }
     well.append(&kit::flow_canvas(&cols, edges));
     if !legend_items.is_empty() {
@@ -1215,11 +1255,11 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
     let revealed = d.egress_ip();
     let pending = d.egress_pending();
     let (eb_txt, eb_tone) = if revealed.is_some() {
-        ("REVEALED", Tone::Caution)
+        ("REVEALED", Status::Caution)
     } else if pending {
-        ("LOADING", Tone::Frost)
+        ("LOADING", Status::Frost)
     } else {
-        ("REDACTED", Tone::Idle)
+        ("REDACTED", Status::Idle)
     };
     let egress = kit::card(
         Some(eb_tone),
@@ -1229,7 +1269,7 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
             Emphasis::Quiet
         },
     );
-    let eb = kit::badge(eb_txt, eb_tone);
+    let eb = kit::badge(eb_txt, Some(eb_tone));
     egress.append(&kit::heading(
         "PUBLIC EGRESS (NON-VPN)",
         Some(eb.upcast_ref()),
@@ -1276,13 +1316,16 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
     // Configured LAN peers matched against IP or hostname probes.
     if !cfg.network.peers.is_empty() {
         let pc = kit::card(None, Emphasis::Quiet);
-        let pb = kit::badge(&format!("{} peers", cfg.network.peers.len()), Tone::Idle);
+        let pb = kit::badge(
+            &format!("{} peers", cfg.network.peers.len()),
+            Some(Status::Idle),
+        );
         pc.append(&kit::heading("LAN PEERS", Some(pb.upcast_ref()), None));
         for peer in &cfg.network.peers {
             let matched = view::probe_for_peer(peer, s.network.lan.as_ref());
             let (mark, right, rt_tone) = match matched {
-                Some(pr) if pr.ok => (Mark::Ok, format!("{} ms", pr.ms), Some(Tone::Go)),
-                Some(_) => (Mark::Fail, "down".into(), Some(Tone::Stop)),
+                Some(pr) if pr.ok => (Mark::Ok, format!("{} ms", pr.ms), Some(Status::Go)),
+                Some(_) => (Mark::Fail, "down".into(), Some(Status::Stop)),
                 None => (Mark::Note, "unchecked".into(), None),
             };
             let text = if peer.note.is_empty() {
@@ -1302,7 +1345,7 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
     } else {
         s.network.resolver.mode.to_uppercase()
     };
-    let rb = kit::badge(&rmode, Tone::Frost);
+    let rb = kit::badge(&rmode, Some(Status::Frost));
     rc.append(&kit::heading(
         "RESOLVER & ROUTES",
         Some(rb.upcast_ref()),
@@ -1393,7 +1436,7 @@ fn split_error(err: Option<&str>, long_right: &str, empty_right: &str) -> (Strin
     }
 }
 
-type CheckRowItem = (Mark, String, String, Option<Tone>, Option<String>);
+type CheckRowItem = (Mark, String, String, Option<Status>, Option<String>);
 
 /// Renders a top-priority failure/trouble summary card when anything fails on `Checks`.
 pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
@@ -1404,14 +1447,14 @@ pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                 Mark::Fail,
                 format!("Captive portal ({portal_host})"),
                 "sign in".into(),
-                Some(Tone::Burn),
+                Some(Status::Burn),
                 None,
             )),
             PortalState::Suspected => rows.push((
                 Mark::Warn,
                 "Portal check returned unexpected response".into(),
                 "check".into(),
-                Some(Tone::Caution),
+                Some(Status::Caution),
                 None,
             )),
             PortalState::Clear => {}
@@ -1421,7 +1464,7 @@ pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                 Mark::Fail,
                 "Gateway DNS port 53 unreachable".into(),
                 "fail".into(),
-                Some(Tone::Stop),
+                Some(Status::Stop),
                 None,
             ));
         }
@@ -1432,7 +1475,7 @@ pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                 Mark::Fail,
                 format!("LAN {name}"),
                 right,
-                Some(Tone::Stop),
+                Some(Status::Stop),
                 detail,
             ));
         }
@@ -1444,7 +1487,7 @@ pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                     Mark::Fail,
                     format!("{}: missing interface {d}", p.name),
                     "fail".into(),
-                    Some(Tone::Stop),
+                    Some(Status::Stop),
                     None,
                 ));
             }
@@ -1454,7 +1497,7 @@ pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                         Mark::Warn,
                         format!("{}: {} bypassed {}", p.name, pr.target, ch.device),
                         pr.via.clone().unwrap_or_else(|| "other".into()),
-                        Some(Tone::Caution),
+                        Some(Status::Caution),
                         None,
                     ));
                 } else if !pr.ok {
@@ -1463,7 +1506,7 @@ pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                         Mark::Fail,
                         format!("{}: {}", p.name, pr.target),
                         right,
-                        Some(Tone::Stop),
+                        Some(Status::Stop),
                         detail,
                     ));
                 }
@@ -1473,7 +1516,7 @@ pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                     Mark::Warn,
                     format!("{}: missing {m}", p.name),
                     "DNS".into(),
-                    Some(Tone::Caution),
+                    Some(Status::Caution),
                     None,
                 ));
             }
@@ -1483,7 +1526,7 @@ pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                     Mark::Fail,
                     format!("{}: DNS error", p.name),
                     right,
-                    Some(Tone::Stop),
+                    Some(Status::Stop),
                     detail,
                 ));
             }
@@ -1492,12 +1535,12 @@ pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
     if rows.is_empty() {
         return None;
     }
-    let c = kit::card(Some(Tone::Stop), Emphasis::Tint);
-    let badge = kit::badge(&format!("{} FAILING", rows.len()), Tone::Stop);
+    let c = kit::card(Some(Status::Stop), Emphasis::Tint);
+    let badge = kit::badge(&format!("{} FAILING", rows.len()), Some(Status::Stop));
     c.append(&kit::heading(
         "NEEDS ATTENTION",
         Some(badge.upcast_ref()),
-        Some(Tone::Stop),
+        Some(Status::Stop),
     ));
     for (m, text, right, rt, detail) in rows {
         c.append(&kit::mark_row_detail(
@@ -1544,11 +1587,11 @@ pub fn checks_probe_matrix(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                     split_error(pr.error.as_deref(), "failed", "no answer")
                 };
                 let rt = if bypass {
-                    Some(Tone::Caution)
+                    Some(Status::Caution)
                 } else if pr.ok {
-                    Some(Tone::Go)
+                    Some(Status::Go)
                 } else {
-                    Some(Tone::Stop)
+                    Some(Status::Stop)
                 };
                 vpn_rows.push((mark, pr.target.clone(), right, rt, detail));
             }
@@ -1580,7 +1623,7 @@ pub fn checks_probe_matrix(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                 if pr.ok { Mark::Ok } else { Mark::Fail },
                 label,
                 right,
-                Some(if pr.ok { Tone::Go } else { Tone::Stop }),
+                Some(if pr.ok { Status::Go } else { Status::Stop }),
                 detail,
             ));
         }
@@ -1600,19 +1643,19 @@ pub fn checks_probe_matrix(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                     Mark::Ok,
                     "Captive portal check".into(),
                     format!("{ms} ms"),
-                    Some(Tone::Go),
+                    Some(Status::Go),
                 ),
                 PortalState::Suspected => (
                     Mark::Warn,
                     "Portal check unexpected".into(),
                     format!("{ms} ms"),
-                    Some(Tone::Caution),
+                    Some(Status::Caution),
                 ),
                 PortalState::Captive { portal_host } => (
                     Mark::Fail,
                     format!("Portal ({portal_host})"),
                     "intercepted".into(),
-                    Some(Tone::Burn),
+                    Some(Status::Burn),
                 ),
             };
             net_rows.push((mark, txt, right, rt, None));
@@ -1630,7 +1673,7 @@ pub fn checks_probe_matrix(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                 } else {
                     "unreachable".into()
                 },
-                Some(if ok { Tone::Go } else { Tone::Stop }),
+                Some(if ok { Status::Go } else { Status::Stop }),
                 None,
             ));
         }
@@ -1643,9 +1686,9 @@ pub fn checks_probe_matrix(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
         return None;
     }
     let all_ok = ok_count == total;
-    let btone = if all_ok { Tone::Go } else { Tone::Caution };
+    let btone = if all_ok { Status::Go } else { Status::Caution };
     let c = kit::card(Some(btone), Emphasis::Quiet);
-    let badge = kit::badge(&format!("{ok_count}/{total} OK"), btone);
+    let badge = kit::badge(&format!("{ok_count}/{total} OK"), Some(btone));
     c.append(&kit::heading(
         "PROBE MATRIX",
         Some(badge.upcast_ref()),
@@ -1678,7 +1721,7 @@ pub fn checks_counters_card(s: &Snapshot) -> Option<gtk::Box> {
         return None;
     }
     let c = kit::card(None, Emphasis::Quiet);
-    let badge = kit::badge("SYSFS", Tone::Idle);
+    let badge = kit::badge("SYSFS", Some(Status::Idle));
     c.append(&kit::heading(
         "PHY & LINK COUNTERS",
         Some(badge.upcast_ref()),
@@ -1697,7 +1740,7 @@ pub fn checks_counters_card(s: &Snapshot) -> Option<gtk::Box> {
             (
                 "Link / MTU",
                 format!("{spd} \u{b7} mtu {}", l.mtu),
-                l.degraded_speed.then_some(Tone::Caution),
+                l.degraded_speed.then_some(Status::Caution),
             ),
             (
                 "RX / TX",
@@ -1711,12 +1754,12 @@ pub fn checks_counters_card(s: &Snapshot) -> Option<gtk::Box> {
             (
                 "Errors (rx/tx)",
                 format!("{} / {}", l.counters.rx_errors, l.counters.tx_errors),
-                (err_total > 0).then_some(Tone::Stop),
+                (err_total > 0).then_some(Status::Stop),
             ),
             (
                 "RX dropped",
                 format!("{} ({drop_rate}/min)", l.counters.rx_dropped),
-                (drop_rate > 0).then_some(Tone::Caution),
+                (drop_rate > 0).then_some(Status::Caution),
             ),
         ];
         c.append(&kit::kv(&rows));
@@ -1733,13 +1776,13 @@ pub fn checks_resolved_card(s: &Snapshot) -> gtk::Box {
     } else {
         &r.mode
     };
-    let badge = kit::badge(&mode_lbl.to_uppercase(), Tone::Frost);
+    let badge = kit::badge(&mode_lbl.to_uppercase(), Some(Status::Frost));
     c.append(&kit::heading(
         "SYSTEMD-RESOLVED",
         Some(badge.upcast_ref()),
         None,
     ));
-    let mut rows: Vec<(&str, String, Option<Tone>)> = vec![(
+    let mut rows: Vec<(&str, String, Option<Status>)> = vec![(
         "LLMNR / mDNS",
         format!(
             "{} / {}",
@@ -1769,7 +1812,7 @@ pub fn checks_resolved_card(s: &Snapshot) -> gtk::Box {
         rows.push((
             rl.device.as_str(),
             format!("{srv}{dom}"),
-            (!rl.default_route && !rl.domains.is_empty()).then_some(Tone::Frost),
+            (!rl.default_route && !rl.domains.is_empty()).then_some(Status::Frost),
         ));
     }
     c.append(&kit::kv(&rows));
@@ -1779,7 +1822,7 @@ pub fn checks_resolved_card(s: &Snapshot) -> gtk::Box {
 /// Interactive `tablet why <host>` trace card rendered at the bottom of `Checks`.
 pub fn checks_why_card(d: &Rc<Board>) -> gtk::Box {
     let c = kit::card(None, Emphasis::Quiet);
-    let badge = kit::badge("6-STAGE", Tone::Frost);
+    let badge = kit::badge("6-STAGE", Some(Status::Frost));
     c.append(&kit::heading(
         "TRACE HOST (WHY)",
         Some(badge.upcast_ref()),
@@ -1872,12 +1915,15 @@ pub fn populate_why_result(
     );
     cmd.set_hexpand(true);
     let exit_tone = match r.exit_code {
-        0 => Tone::Go,
-        75 => Tone::Caution,
-        _ => Tone::Stop,
+        0 => Status::Go,
+        75 => Status::Caution,
+        _ => Status::Stop,
     };
     hdr.append(&cmd);
-    hdr.append(&kit::badge(&format!("exit {}", r.exit_code), exit_tone));
+    hdr.append(&kit::badge(
+        &format!("exit {}", r.exit_code),
+        Some(exit_tone),
+    ));
     well.append(&hdr);
     let summary = match at {
         Some(ts) => format!("{} (traced {})", r.summary, hhmm(ts)),
@@ -1890,7 +1936,7 @@ pub fn populate_why_result(
                 Mark::Fail,
                 &st.stage,
                 "failed",
-                Some(Tone::Stop),
+                Some(Status::Stop),
                 Some(&st.detail),
             ));
         } else {
@@ -1913,7 +1959,7 @@ pub fn doctor_network_card(s: &Snapshot, cfg: &Config) -> gtk::Box {
     } else {
         s.network.backend.to_uppercase()
     };
-    let badge = kit::badge(&bk, Tone::Frost);
+    let badge = kit::badge(&bk, Some(Status::Frost));
     c.append(&kit::heading(
         "NETWORK STACK",
         Some(badge.upcast_ref()),
@@ -1957,7 +2003,7 @@ pub fn doctor_network_card(s: &Snapshot, cfg: &Config) -> gtk::Box {
             } else {
                 "not set".into()
             },
-            s.network.egress_configured.then_some(Tone::Go),
+            s.network.egress_configured.then_some(Status::Go),
         ),
         (
             "Udev DNS hook",
@@ -1966,7 +2012,7 @@ pub fn doctor_network_card(s: &Snapshot, cfg: &Config) -> gtk::Box {
             } else {
                 "absent".into()
             },
-            s.network.udev_dns_hook.then_some(Tone::Caution),
+            s.network.udev_dns_hook.then_some(Status::Caution),
         ),
     ];
     c.append(&kit::kv(&rows));
