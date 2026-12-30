@@ -477,6 +477,11 @@ impl Model {
                         t.phase = Phase::Held;
                     }
                 }
+            } else if let Some(t) = self.tracks.get_mut(&p.name)
+                && self.cfg.profile(&p.name).is_some_and(|old| old != p)
+            {
+                // One that is running looks for the DNS the old one named.
+                t.epoch += 1;
             }
         }
         self.cfg = cfg;
@@ -3885,6 +3890,22 @@ ovpn = "/home/user/beta.ovpn"
             }
         }
         assert_eq!(said, vec!["Network down"], "down for eight minutes");
+    }
+
+    #[test]
+    fn a_check_for_the_old_dns_says_nothing_of_the_new() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        let of = m.checking("work");
+        let mut c = cfg();
+        c.profiles[0].zones = vec!["corp.example.com".into()];
+        let claims = [("/home/user/work.ovpn".to_string(), Some("work".to_string()))];
+        assert!(m.reload(c, &claims.into()));
+        assert_ne!(
+            m.check_of("work"),
+            of,
+            "the check the edit asks for would share its answer"
+        );
     }
 
     #[test]
