@@ -229,7 +229,9 @@ impl NetlinkSampler {
         let mut nl_routes: Vec<NlRoute> =
             parse_nl_routes(&dump_request(&fd, RTM_GETROUTE, libc::AF_INET as u8, 3)?);
         let v6 = dump_request(&fd, RTM_GETROUTE, libc::AF_INET6 as u8, 4)?;
-        nl_routes.extend(parse_nl_routes(&v6));
+        // A kernel without IPv6 answers with every family's routes instead.
+        let v6 = parse_nl_routes(&v6).into_iter();
+        nl_routes.extend(v6.filter(|r| r.family == libc::AF_INET6 as u8));
 
         let mut names_by_idx: BTreeMap<i32, String> = BTreeMap::new();
         for l in &nl_links {
