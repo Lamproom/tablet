@@ -613,8 +613,22 @@ const NM_DEVICE: &str = "org.freedesktop.NetworkManager.Device";
 const NM_WIRELESS: &str = "org.freedesktop.NetworkManager.Device.Wireless";
 const NM_AP: &str = "org.freedesktop.NetworkManager.AccessPoint";
 
-/// The saved networks: by name, each profile and whether it joins by itself.
-type Saved = HashMap<String, Vec<(OwnedObjectPath, bool)>>;
+/// The saved networks: by name, each profile, whether it joins by itself and
+/// what it is for.
+type Saved = HashMap<String, Vec<(OwnedObjectPath, bool, WifiSecurity)>>;
+
+/// The one of a name's `profiles` that joins a network with this security.
+fn nm_fitting(
+    profiles: &[(OwnedObjectPath, bool, WifiSecurity)],
+    on_air: WifiSecurity,
+) -> Option<&(OwnedObjectPath, bool, WifiSecurity)> {
+    profiles.iter().find(|(_, _, of)| match of {
+        // Enhanced Open may have an open half.
+        WifiSecurity::Owe => matches!(on_air, WifiSecurity::Owe | WifiSecurity::Open),
+        WifiSecurity::Open | WifiSecurity::Enterprise => on_air == *of,
+        _ => on_air.asks(),
+    })
+}
 
 /// What NetworkManager said before and need not be asked again: each saved
 /// network, access point and device is a call of its own, and one link
@@ -624,7 +638,7 @@ pub struct NmKnown {
     /// Whose words these are. Another NetworkManager has said nothing yet.
     owner: String,
     /// The profiles, with the network of those that are for Wi-Fi.
-    profiles: HashMap<OwnedObjectPath, Option<(String, bool)>>,
+    profiles: HashMap<OwnedObjectPath, Option<(String, bool, WifiSecurity)>>,
     /// Since when: somebody else may change one, and nothing here hears it.
     profiles_at: Option<std::time::Instant>,
     /// Which devices are not Wi-Fi.
@@ -708,7 +722,7 @@ fn nm_wifi_device(
 fn nm_saved_connections(
     conn: &Connection,
     owner: &str,
-    known: &mut HashMap<OwnedObjectPath, Option<(String, bool)>>,
+    known: &mut HashMap<OwnedObjectPath, Option<(String, bool, WifiSecurity)>>,
 ) -> Result<Saved> {
     let paths: Vec<OwnedObjectPath> = nm_call(
         conn,
@@ -736,18 +750,18 @@ fn nm_saved_connections(
             };
             known.insert(p.clone(), nm_wifi_profile(&settings));
         }
-        if let Some((ssid, auto)) = &known[&p] {
-            out.entry(ssid.clone()).or_default().push((p, *auto));
+        if let Some((ssid, auto, sec)) = &known[&p] {
+            out.entry(ssid.clone()).or_default().push((p, *auto, *sec));
         }
     }
     Ok(out)
 }
 
-/// The network a profile is for and whether it joins by itself, if it is a
-/// Wi-Fi one.
+/// The network a profile is for, whether it joins by itself and what joining
+/// takes, if it is a Wi-Fi one.
 fn nm_wifi_profile(
     settings: &HashMap<String, HashMap<String, OwnedVariant>>,
-) -> Option<(String, bool)> {
+) -> Option<(String, bool, WifiSecurity)> {
     let Value::Bytes(ssid) = dbus::value(settings.get("802-11-wireless")?.get("ssid")?) else {
         return None;
     };
@@ -756,7 +770,18 @@ fn nm_wifi_profile(
         .and_then(|c| c.get("autoconnect"))
         .and_then(|v| dbus::value(v).as_bool())
         .unwrap_or(true);
-    Some((String::from_utf8_lossy(&ssid).into_owned(), auto))
+    let key_mgmt = settings
+        .get("802-11-wireless-security")
+        .and_then(|s| s.get("key-mgmt"))
+        .map(|v| dbus::value(v));
+    let sec = match key_mgmt.as_ref().and_then(Value::as_str) {
+        None => WifiSecurity::Open,
+        Some("owe") => WifiSecurity::Owe,
+        Some("sae") => WifiSecurity::Wpa3,
+        Some(k) if k.starts_with("wpa-eap") => WifiSecurity::Enterprise,
+        Some(_) => WifiSecurity::Wpa2,
+    };
+    Some((String::from_utf8_lossy(&ssid).into_owned(), auto, sec))
 }
 
 /// The access point's name as it is on the air, and what joining it takes.
@@ -770,14 +795,16 @@ fn nm_ap(p: &Props) -> Option<(&[u8], WifiSecurity)> {
 }
 
 /// Which of the access points of one name a join is for: one that asks for
-/// the passphrase there is, else any that is not open.
+/// the passphrase there is, else one that is saved, and an open one last.
 fn nm_pick(
     found: Vec<(Vec<u8>, WifiSecurity)>,
     passphrase: bool,
+    profiles: &[(OwnedObjectPath, bool, WifiSecurity)],
 ) -> Option<(Vec<u8>, WifiSecurity)> {
-    found
-        .into_iter()
-        .min_by_key(|(_, s)| (passphrase && !s.asks(), *s == WifiSecurity::Open))
+    found.into_iter().min_by_key(|(_, s)| {
+        let saved = nm_fitting(profiles, *s).is_some();
+        (passphrase && !s.asks(), !saved, *s == WifiSecurity::Open)
+    })
 }
 
 fn nm_access_points(conn: &Connection, owner: &str, dev: &str) -> Result<Vec<OwnedObjectPath>> {
@@ -859,7 +886,8 @@ fn nm_read(conn: &Connection, known: &mut NmKnown) -> Result<WifiState> {
         let freq_mhz = p.get("Frequency").and_then(Value::as_i64).unwrap_or(0) as u32;
         let band = band_from_freq(freq_mhz).to_string();
         let connected = ap.as_str() == active_ap;
-        let saved_info = saved.get(&ssid).and_then(|v| v.first());
+        // A twin that shares its name is not saved with it.
+        let saved_info = saved.get(&ssid).and_then(|v| nm_fitting(v, security));
         if connected {
             state.active_ssid = Some(ssid.clone());
             state.active_rssi = Some(rssi_dbm);
@@ -939,6 +967,8 @@ fn nm_connect(
     // A name that is not UTF-8 is only known here as it is shown. What is on
     // the air says it whole.
     let mut raw_ssid = ssid.as_bytes().to_vec();
+    let saved = nm_saved_connections(conn, &owner, &mut Default::default())?;
+    let profiles = saved.get(ssid).map(Vec::as_slice).unwrap_or_default();
     if !hidden && (resolved_sec.is_none() || ssid.contains('\u{fffd}')) {
         let mut found = vec![];
         for ap in nm_access_points(conn, &owner, &dev_path)? {
@@ -950,17 +980,29 @@ fn nm_connect(
                 found.push((name.to_vec(), sec));
             }
         }
-        if let Some((name, sec)) = nm_pick(found, passphrase.is_some()) {
+        if let Some((name, sec)) = nm_pick(found, passphrase.is_some(), profiles) {
             raw_ssid = name;
             resolved_sec = Some(sec);
         }
     }
-    let saved = nm_saved_connections(conn, &owner, &mut Default::default())?;
-    let is_saved = saved.contains_key(ssid);
-    if resolved_sec == Some(WifiSecurity::Enterprise) && !is_saved {
+    // A passphrase is never for an open network's profile, nor an enterprise's.
+    let profile = match resolved_sec.or(passphrase.as_ref().map(|_| WifiSecurity::Wpa2)) {
+        Some(sec) => nm_fitting(profiles, sec),
+        None => profiles.first(),
+    };
+    if resolved_sec == Some(WifiSecurity::Enterprise) && profile.is_none() {
         return Err(anyhow!(
             "802.1X Enterprise Wi-Fi requires backend profile configuration"
         ));
+    }
+    // Without one NetworkManager would save an open network of this name, and
+    // join any that turns up.
+    if profile.is_none() && passphrase.is_none() {
+        match resolved_sec {
+            None if !hidden => return Err(anyhow!("network `{ssid}` not in scan results")),
+            Some(sec) if sec.asks() => return Err(anyhow!("{ssid} asks for a passphrase")),
+            _ => {}
+        }
     }
     let key_mgmt = match resolved_sec {
         Some(WifiSecurity::Wpa3) => Some("sae"),
@@ -968,7 +1010,7 @@ fn nm_connect(
         Some(WifiSecurity::Open) | Some(WifiSecurity::Enterprise) => None,
         _ => passphrase.as_ref().map(|_| "wpa-psk"),
     };
-    if let Some((conn_path, _)) = saved.get(ssid).and_then(|v| v.first()) {
+    if let Some((conn_path, _, _)) = profile {
         if resolved_sec.is_none_or(WifiSecurity::asks)
             && let Some(pw) = &passphrase
         {
@@ -1101,7 +1143,7 @@ fn nm_forget(conn: &Connection, ssid: &str) -> Result<()> {
     let Some(matches) = saved.get(ssid) else {
         return Err(anyhow!("network `{ssid}` is not saved"));
     };
-    for (path, _) in matches {
+    for (path, _, _) in matches {
         zbus::block_on(conn.call_method(
             Some(owner.as_str()),
             path.as_str(),
@@ -1117,7 +1159,7 @@ fn nm_set_auto_connect(conn: &Connection, ssid: &str, enabled: bool) -> Result<(
     let owner =
         dbus::owner(conn, NM_BUS)?.ok_or_else(|| anyhow!("NetworkManager is not running"))?;
     let saved = nm_saved_connections(conn, &owner, &mut Default::default())?;
-    let (path, _) = saved
+    let (path, _, _) = saved
         .get(ssid)
         .and_then(|v| v.first())
         .ok_or_else(|| anyhow!("network `{ssid}` is not saved"))?;
@@ -1187,12 +1229,34 @@ mod tests {
         use WifiSecurity::*;
         let pick = |all: &[WifiSecurity], pw| {
             let found = all.iter().map(|s| (b"Home".to_vec(), *s)).collect();
-            nm_pick(found, pw).map(|(_, s)| s)
+            nm_pick(found, pw, &[]).map(|(_, s)| s)
         };
         assert_eq!(pick(&[Open, Wpa2], true), Some(Wpa2));
         assert_eq!(pick(&[Open, Wpa2], false), Some(Wpa2));
         assert_eq!(pick(&[Open, Enterprise, Wpa3], true), Some(Wpa3));
         assert_eq!(pick(&[Open], true), Some(Open));
         assert_eq!(pick(&[], true), None);
+    }
+
+    /// The open network's profile was taken for the protected one of its
+    /// name: joined in its place, or given its passphrase.
+    #[test]
+    fn a_profile_is_only_for_networks_it_can_join() {
+        use WifiSecurity::*;
+        let at = |s: &str| OwnedObjectPath::try_from(format!("/{s}")).unwrap();
+        let saved = |all: &[WifiSecurity]| -> Vec<_> {
+            all.iter().map(|s| (at(s.slug()), true, *s)).collect()
+        };
+        let fits = |of, on_air| nm_fitting(&saved(&[of]), on_air).is_some();
+        assert!(fits(Wpa2, Wpa2) && fits(Wpa2, Wpa3) && fits(Wpa3, Wpa2));
+        assert!(!fits(Wpa2, Open) && !fits(Wpa2, Enterprise) && !fits(Open, Wpa2));
+        assert!(!fits(Enterprise, Wpa2) && fits(Enterprise, Enterprise));
+        assert!(fits(Owe, Open) && !fits(Open, Owe));
+        let both = saved(&[Open, Wpa2]);
+        assert_eq!(nm_fitting(&both, Wpa2).unwrap().0, at("wpa2"));
+        let found = || vec![(b"Cafe".to_vec(), Wpa2), (b"Cafe".to_vec(), Open)];
+        let pick = |pw| nm_pick(found(), pw, &saved(&[Open])).unwrap().1;
+        assert_eq!(pick(false), Open, "the saved one");
+        assert_eq!(pick(true), Wpa2, "the one the passphrase is for");
     }
 }

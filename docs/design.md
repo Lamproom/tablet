@@ -398,7 +398,11 @@ the command.
 
 Two Wi-Fi networks may share a name, as an open twin beside yours does. A
 join is for the one with the security it was asked for, else for one that is
-saved, and for an open one last.
+saved, and for an open one last. One is saved only when a profile of its name
+can join it: NetworkManager's profile for an open network is not the
+protected one's, and never gets its passphrase. A network that asks for a
+passphrase is not joined without one, which NetworkManager would save as an
+open one. A join is waited for up to 25 seconds, and one that fails says so.
 
 WireGuard links come from the kernel, so they are followed also when
 openvpn3's sessions cannot be read. Bringing one up or down shows as
