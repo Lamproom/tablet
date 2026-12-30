@@ -614,7 +614,8 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
         let cb = count_badge.clone();
         filter_entry.connect_search_changed(move |e| {
             let q = e.text().to_string();
-            if q == bd.wifi_filter() {
+            // It tells a moment late: of one that closing took away, too.
+            if q == bd.wifi_filter() || !bd.is_wifi_filter(e) {
                 return;
             }
             bd.set_wifi_filter_raw(q);

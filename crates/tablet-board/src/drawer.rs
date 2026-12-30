@@ -848,6 +848,11 @@ impl Board {
         self.wifi_filter.borrow().clone()
     }
 
+    /// `e` is the filter there is now.
+    pub(crate) fn is_wifi_filter(&self, e: &gtk::SearchEntry) -> bool {
+        self.wifi_filter_entry.borrow().as_ref() == Some(e)
+    }
+
     pub(crate) fn set_wifi_filter_raw(&self, text: String) {
         *self.wifi_filter.borrow_mut() = text;
     }
