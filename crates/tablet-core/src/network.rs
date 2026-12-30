@@ -180,6 +180,8 @@ pub struct ResolverSummary {
 #[serde(rename_all = "snake_case")]
 pub enum WifiSecurity {
     Open,
+    /// Enhanced Open: encrypted, and nobody asks for a passphrase.
+    Owe,
     Wpa2,
     Wpa3,
     Enterprise,
@@ -191,10 +193,66 @@ impl WifiSecurity {
     pub fn label(self) -> &'static str {
         match self {
             WifiSecurity::Open => "OPEN",
+            WifiSecurity::Owe => "OWE",
             WifiSecurity::Wpa2 => "WPA2",
             WifiSecurity::Wpa3 => "WPA3",
             WifiSecurity::Enterprise => "802.1X",
             WifiSecurity::Unknown => "SECURED",
+        }
+    }
+
+    /// As a `wifi_connect` request spells it.
+    pub fn slug(self) -> &'static str {
+        match self {
+            WifiSecurity::Wpa3 => "wpa3",
+            WifiSecurity::Open => "open",
+            WifiSecurity::Owe => "owe",
+            WifiSecurity::Enterprise => "enterprise",
+            WifiSecurity::Wpa2 | WifiSecurity::Unknown => "wpa2",
+        }
+    }
+
+    pub fn parse_slug(s: &str) -> WifiSecurity {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" => WifiSecurity::Open,
+            "owe" => WifiSecurity::Owe,
+            "wpa3" | "sae" => WifiSecurity::Wpa3,
+            "enterprise" | "8021x" | "802.1x" => WifiSecurity::Enterprise,
+            _ => WifiSecurity::Wpa2,
+        }
+    }
+
+    /// Joining it takes a passphrase.
+    pub fn asks(self) -> bool {
+        matches!(
+            self,
+            WifiSecurity::Wpa2 | WifiSecurity::Wpa3 | WifiSecurity::Unknown
+        )
+    }
+
+    /// From NetworkManager's `Flags`, `WpaFlags` and `RsnFlags` of an access
+    /// point (`NM80211ApFlags`, `NM80211ApSecurityFlags`).
+    pub fn from_nm(flags: i64, wpa: i64, rsn: i64) -> WifiSecurity {
+        const PRIVACY: i64 = 0x1;
+        const PSK: i64 = 0x100;
+        const EAP: i64 = 0x200 | 0x2000;
+        const SAE: i64 = 0x400;
+        const OWE: i64 = 0x800;
+        let any = wpa | rsn;
+        if any & PSK != 0 {
+            // With SAE beside it too: what every card can join.
+            WifiSecurity::Wpa2
+        } else if rsn & SAE != 0 {
+            WifiSecurity::Wpa3
+        } else if any & EAP != 0 {
+            WifiSecurity::Enterprise
+        } else if rsn & OWE != 0 {
+            WifiSecurity::Owe
+        } else if flags & PRIVACY == 0 {
+            // Also the open half of an Enhanced Open pair.
+            WifiSecurity::Open
+        } else {
+            WifiSecurity::Wpa2
         }
     }
 
@@ -240,6 +298,9 @@ pub struct WifiState {
     pub active_freq_mhz: Option<u32>,
     pub active_rate_mbps: Option<u32>,
     pub networks: Vec<WifiNetwork>,
+    /// When NetworkManager last finished a scan, by its own clock.
+    #[serde(skip)]
+    pub last_scan: Option<i64>,
 }
 
 /// Captive portal detection outcome. Never stores full redirect URLs or
@@ -1230,6 +1291,25 @@ mod tests {
             url("HTTP/1.1 511 Network Authentication Required\r\n\r\n"),
             "http://probe.example.com:8080/204?x=1"
         );
+    }
+
+    /// (`Flags`, `WpaFlags`, `RsnFlags`) as NetworkManager gives them. Only
+    /// PSK and SAE ask for a passphrase.
+    #[test]
+    fn networkmanager_s_security_flags() {
+        for (flags, wpa, rsn, sec) in [
+            (0, 0, 0, WifiSecurity::Open),
+            (1, 0, 0x188, WifiSecurity::Wpa2),
+            (1, 0x144, 0, WifiSecurity::Wpa2),
+            (1, 0, 0x588, WifiSecurity::Wpa2),
+            (1, 0, 0x488, WifiSecurity::Wpa3),
+            (1, 0, 0x288, WifiSecurity::Enterprise),
+            (1, 0, 0x2088, WifiSecurity::Enterprise),
+            (0, 0, 0x888, WifiSecurity::Owe),
+            (0, 0, 0x1000, WifiSecurity::Open),
+        ] {
+            assert_eq!(WifiSecurity::from_nm(flags, wpa, rsn), sec, "{rsn:#x}");
+        }
     }
 
     #[test]

@@ -1191,14 +1191,7 @@ fn wifi_cmd(action: Option<&str>, arg: Option<&str>) -> Result<i32> {
                         .networks
                         .iter()
                         .find(|n| n.ssid == ssid)
-                        .is_none_or(|n| {
-                            !n.saved
-                                && !matches!(
-                                    n.security,
-                                    tablet_core::network::WifiSecurity::Open
-                                        | tablet_core::network::WifiSecurity::Enterprise
-                                )
-                        })
+                        .is_none_or(|n| !n.saved && n.security.asks())
                 });
                 if need_pw {
                     read_passphrase_tty(&format!("Passphrase for {ssid}: "))

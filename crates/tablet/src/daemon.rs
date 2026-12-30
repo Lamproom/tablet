@@ -2154,8 +2154,8 @@ fn reload_config(d: &Shared) {
         })
         .collect();
     let mut st = d.lock();
-    let lan_changed = st.m.cfg.network.lan_probes != cfg.network.lan_probes
-        || st.m.cfg.network.portal_url != cfg.network.portal_url;
+    let network = st.m.cfg.network != cfg.network;
+    let lan = network || st.m.cfg.checks != cfg.checks;
     if !st.m.reload(cfg, &claims) {
         return;
     }
@@ -2174,7 +2174,11 @@ fn reload_config(d: &Shared) {
     }
     d.cv.notify_all();
     drop(st);
-    if lan_changed {
+    if network {
+        crate::daemon_net::refresh_soon(d);
+    }
+    if lan {
+        // It also learns from this how long to wait for the next one.
         d.net.trigger_lan_check();
     }
     d.mark(|q| q.all = true);

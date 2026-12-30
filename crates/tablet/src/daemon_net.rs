@@ -92,29 +92,37 @@ impl NetHub {
     }
 }
 
-/// What the services know beyond the kernel: DNS, Wi-Fi and who manages
-/// each link. A field is `None` when its service did not answer, and what was
+/// What the services know beyond the kernel: Wi-Fi and who manages each
+/// link. A field is `None` when its service did not answer, and what was
 /// known of it stays.
 #[cfg(target_os = "linux")]
+#[derive(Default)]
 struct Details {
-    resolver: Option<tablet_core::network::ResolverSummary>,
     wifi: Option<tablet_core::network::WifiState>,
-    networkd: bool,
-    managed: std::collections::HashMap<i32, String>,
+    networkd: Option<crate::driver::networkd::Links>,
 }
 
-/// The one reader of [`Details`]. A service that hangs takes its 5 seconds
-/// here, and never holds up what the kernel says.
+/// Which reads of the services were asked for.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Turns {
+    asked: u64,
+    done: u64,
+    /// Somebody is waiting for one.
+    now: bool,
+}
+
+/// The one reader of the services. One that hangs takes its 2 seconds here,
+/// and never holds up what the kernel says.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct DetailsHub {
-    /// Reads asked for, and the newest one that is done.
-    turns: Mutex<(u64, u64)>,
+    turns: Mutex<Turns>,
     cv: Condvar,
 }
 
-/// The least time between two reads of the services: containers coming and
-/// going change links many times a second.
+/// The least time between two reads of the services that nobody waits for:
+/// containers coming and going change links many times a second.
 #[cfg(target_os = "linux")]
 const DETAILS_GAP: Duration = Duration::from_secs(1);
 
@@ -125,31 +133,40 @@ const DETAILS_WAIT: Duration = Duration::from_secs(4);
 
 #[cfg(target_os = "linux")]
 impl DetailsHub {
-    fn ask(&self) -> u64 {
-        let mut t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        t.0 += 1;
-        self.cv.notify_all();
-        t.0
+    fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
+        self.turns.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn wait(&self, turn: u64, timeout: Duration) {
-        let t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.cv.wait_timeout_while(t, timeout, |t| t.1 < turn);
+    fn ask(&self) {
+        self.lock().asked += 1;
+        self.cv.notify_all();
+    }
+
+    /// Asks, and waits for the answer up to `timeout`.
+    fn wait(&self, timeout: Duration) {
+        let mut t = self.lock();
+        t.asked += 1;
+        t.now = true;
+        let turn = t.asked;
+        self.cv.notify_all();
+        let _ = self.cv.wait_timeout_while(t, timeout, |t| t.done < turn);
     }
 
     fn run(&self, d: &Shared) {
         let mut conn: Option<zbus::Connection> = None;
+        let mut known = Known::default();
         loop {
             let turn = {
-                let t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-                self.cv
-                    .wait_while(t, |t| t.0 == t.1)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0
+                let mut t = self
+                    .cv
+                    .wait_while(self.lock(), |t| t.asked == t.done)
+                    .unwrap_or_else(|e| e.into_inner());
+                t.now = false;
+                t.asked
             };
             let began = Instant::now();
             if !conn.as_ref().is_some_and(crate::driver::dbus::bus_alive) {
-                conn = match crate::driver::dbus::connect() {
+                conn = match crate::driver::dbus::connect_timeout(crate::driver::dbus::HUNG) {
                     Ok(c) => Some(c),
                     Err(e) => {
                         log!("tablet: system bus for network snapshot: {e:#}");
@@ -158,22 +175,29 @@ impl DetailsHub {
                 };
             }
             if let Some(c) = &conn {
-                let details = read_details(d, c);
-                publish(d, |net| merge(net, details));
+                read_details(d, c, &mut known);
             }
-            {
-                let mut t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-                t.1 = turn;
-                self.cv.notify_all();
-            }
-            std::thread::sleep(DETAILS_GAP.saturating_sub(began.elapsed()));
+            self.lock().done = turn;
+            self.cv.notify_all();
+            let gap = DETAILS_GAP.saturating_sub(began.elapsed());
+            let _ = self.cv.wait_timeout_while(self.lock(), gap, |t| !t.now);
         }
     }
 }
 
+/// What the services said that does not change with every event.
 #[cfg(target_os = "linux")]
-fn read_details(d: &Shared, conn: &zbus::Connection) -> Details {
-    let (backend, names, default, blocked) = {
+#[derive(Default)]
+struct Known {
+    links: std::collections::HashMap<i32, String>,
+    nm: crate::driver::wifi::NmKnown,
+}
+
+/// Asks each service, and publishes what it says before the next is asked:
+/// one that hangs holds up only those after it.
+#[cfg(target_os = "linux")]
+fn read_details(d: &Shared, conn: &zbus::Connection, known: &mut Known) {
+    let (backend, names, default, physical, blocked) = {
         let st = d.lock();
         let net = st.m.network();
         (
@@ -183,50 +207,78 @@ fn read_details(d: &Shared, conn: &zbus::Connection) -> Details {
                 .map(|l| (l.ifindex, l.name.clone()))
                 .collect(),
             net.default_link().map(|l| l.ifindex),
+            net.links
+                .iter()
+                .filter(|l| l.kind.is_physical() || l.default_route)
+                .map(|l| l.ifindex)
+                .collect::<Vec<i32>>(),
             net.wifi.rfkill_blocked,
         )
     };
-    let resolver = crate::driver::resolved::summary(conn, &names, default);
-    let networkd = crate::driver::networkd::active(conn);
-    let managed = if networkd {
-        crate::driver::networkd::link_states(conn)
-    } else {
-        Default::default()
-    };
-    Details {
-        resolver,
-        wifi: crate::driver::wifi::read(conn, &backend, blocked),
-        networkd,
-        managed,
+    if let Some(r) = crate::driver::resolved::summary(conn, &names, default) {
+        publish(d, |net| net.resolver = r);
+    }
+    let networkd = crate::driver::networkd::links(conn, &physical, &mut known.links);
+    publish(d, |net| {
+        merge(
+            net,
+            Details {
+                networkd,
+                wifi: None,
+            },
+        )
+    });
+    if let Some(w) = crate::driver::wifi::read(conn, &backend, blocked, &mut known.nm) {
+        publish(d, |net| {
+            // Who manages a link is told again, for the Wi-Fi's own.
+            let networkd = net.backend.starts_with("networkd").then(|| {
+                net.links
+                    .iter()
+                    .filter_map(|l| Some((l.ifindex, known.links.get(&l.ifindex)?.clone())))
+                    .collect()
+            });
+            merge(
+                net,
+                Details {
+                    networkd: Some(networkd),
+                    wifi: Some(w),
+                },
+            )
+        });
     }
 }
 
 #[cfg(target_os = "linux")]
 fn merge(net: &mut NetworkSnapshot, d: Details) {
-    if let Some(r) = d.resolver {
-        net.resolver = r;
-    }
     if let Some(w) = d.wifi {
         let blocked = net.wifi.rfkill_blocked;
         net.wifi = w;
         net.wifi.rfkill_blocked = blocked;
     }
     let wifi = &net.wifi;
-    for l in &mut net.links {
-        l.managed_by = match d.managed.get(&l.ifindex).map(String::as_str) {
-            Some("unmanaged") => {
-                if wifi.backend != "none" && wifi.device.as_deref() == Some(l.name.as_str()) {
-                    wifi.backend.clone()
-                } else {
-                    "unmanaged".into()
+    // One that did not answer manages what it managed.
+    let runs = match &d.networkd {
+        Some(links) => links.is_some(),
+        None => net.backend.starts_with("networkd"),
+    };
+    if let Some(links) = d.networkd {
+        let managed = links.unwrap_or_default();
+        for l in &mut net.links {
+            l.managed_by = match managed.get(&l.ifindex).map(String::as_str) {
+                Some("unmanaged") => {
+                    if wifi.backend != "none" && wifi.device.as_deref() == Some(l.name.as_str()) {
+                        wifi.backend.clone()
+                    } else {
+                        "unmanaged".into()
+                    }
                 }
-            }
-            Some(_) => "networkd".into(),
-            None if wifi.backend == "networkmanager" => "networkmanager".into(),
-            None => "kernel".into(),
-        };
+                Some(_) => "networkd".into(),
+                None if wifi.backend == "networkmanager" => "networkmanager".into(),
+                None => "kernel".into(),
+            };
+        }
     }
-    net.backend = match (d.networkd, wifi.backend.as_str()) {
+    net.backend = match (runs, wifi.backend.as_str()) {
         (true, "iwd") => "networkd+iwd",
         (true, "networkmanager") => "networkd+nm",
         (true, _) => "networkd",
@@ -288,6 +340,9 @@ fn publish(d: &Shared, change: impl FnOnce(&mut NetworkSnapshot)) {
         let mut net = st.m.network().clone();
         let (ctx, wg) = (net_ctx(&net), wg_link_states(&cfg, &net));
         change(&mut net);
+        if net == *st.m.network() {
+            return;
+        }
         let after = net_ctx(&net);
         let moved = after != ctx && after.0;
         let wg_moved = wg_link_states(&cfg, &net) != wg;
@@ -355,18 +410,20 @@ fn refresh_kernel(d: &Shared) {
 /// Reads the network again: the kernel at once, the services in their own
 /// time.
 #[cfg(target_os = "linux")]
-fn refresh_soon(d: &Shared) {
+pub fn refresh_soon(d: &Shared) {
     refresh_kernel(d);
     d.net.details.ask();
 }
+
+#[cfg(not(target_os = "linux"))]
+pub fn refresh_soon(_d: &Shared) {}
 
 /// Reads the network again and waits for the services, as long as they
 /// answer in time.
 #[cfg(target_os = "linux")]
 pub fn refresh_network(d: &Shared) {
     refresh_kernel(d);
-    let turn = d.net.details.ask();
-    d.net.details.wait(turn, DETAILS_WAIT);
+    d.net.details.wait(DETAILS_WAIT);
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -496,17 +553,21 @@ pub fn wifi_scan(d: &Shared) -> Result<()> {
     crate::driver::wifi::scan(&conn, &pref)?;
     // The call returns when the scan begins. What it finds comes in over
     // the next seconds, so look again until the backend says it is done.
+    let before = d.lock().m.network().wifi.last_scan;
     let d = d.clone();
     std::thread::spawn(move || {
         for n in 0..SCAN_LOOKS {
             std::thread::sleep(Duration::from_secs(1));
             refresh_network(&d);
-            // NetworkManager never says so, and an iwd scan takes a moment
-            // to be seen as one.
+            // An iwd scan takes a moment to be seen as one.
             let done = {
                 let st = d.lock();
                 let wifi = &st.m.network().wifi;
-                wifi.backend == "iwd" && !wifi.scanning
+                if wifi.backend == "iwd" {
+                    !wifi.scanning
+                } else {
+                    wifi.last_scan != before
+                }
             };
             if n >= 2 && done {
                 break;

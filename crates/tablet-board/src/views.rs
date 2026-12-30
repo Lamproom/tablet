@@ -752,13 +752,13 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
             badges.push(kit::badge(net.security.label(), None).upcast());
             if net.saved {
                 badges.push(kit::badge("Saved", Some(Status::Go)).upcast());
-            } else if net.security != WifiSecurity::Open {
+            } else if net.security.asks() {
                 badges.push(kit::badge("Passphrase required", Some(Status::Caution)).upcast());
             }
             c.append(&kit::badge_row(badges));
 
             let blocked_enterprise = net.security == WifiSecurity::Enterprise && !net.saved;
-            let need_pw = !net.saved && net.security != WifiSecurity::Open && !blocked_enterprise;
+            let need_pw = !net.saved && net.security.asks();
             let mut focus_pw: Option<gtk::PasswordEntry> = None;
             let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             btns.add_css_class("actions");
@@ -808,7 +808,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                         bd.send_req(Request::WifiConnect {
                             ssid: ssid.clone(),
                             passphrase,
-                            security: Some(security_slug(sec).into()),
+                            security: Some(sec.slug().into()),
                             hidden: false,
                             auto_connect,
                         });
@@ -897,7 +897,8 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                 badges.push(kit::badge("PORTAL", Some(Status::Burn)).upcast());
             }
 
-            let direct_join = net.saved || net.security == WifiSecurity::Open;
+            let direct_join =
+                net.saved || matches!(net.security, WifiSecurity::Open | WifiSecurity::Owe);
             let action_top: gtk::Widget = if direct_join {
                 let b = d.net_button(
                     &format!("wifi:join:{}", net.ssid),
@@ -905,7 +906,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                     Request::WifiConnect {
                         ssid: net.ssid.clone(),
                         passphrase: None,
-                        security: Some(security_slug(net.security).into()),
+                        security: Some(net.security.slug().into()),
                         hidden: false,
                         auto_connect: net.auto_connect || net.saved,
                     },
@@ -960,15 +961,6 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
     }
     if selected.is_some() && !rendered_selected {
         d.clear_wifi_selected_quiet();
-    }
-}
-
-fn security_slug(sec: WifiSecurity) -> &'static str {
-    match sec {
-        WifiSecurity::Wpa3 => "wpa3",
-        WifiSecurity::Open => "open",
-        WifiSecurity::Enterprise => "enterprise",
-        _ => "wpa2",
     }
 }
 

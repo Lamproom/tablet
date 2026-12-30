@@ -380,14 +380,23 @@ finishes, or of a connection before the one there is now, is thrown away.
 Netlink says when a link, an address or a route changes. The daemon then
 publishes what the kernel knows at once, and one worker thread
 (`net-details`) asks the services for the rest: the Wi-Fi backend, networkd
-and systemd-resolved, at most once a second however many events come. A
-service that hangs costs its own part of the picture for one read and never
+and systemd-resolved, at most once a second however many events come (a
+command that waits for the answer is not held to that). Each one's part is
+published before the next is asked. Of networkd's links the physical ones are
+asked about each time and the others until they are configured or left alone;
+of NetworkManager's, its access points once per scan and its profiles once a
+minute, or when Tablet changed one. A service that hangs costs its own part of the picture for one read and never
 the links, the routes or the lamp: its calls give up after 2 seconds, the
 first that does ends the questions to that service, and what was last known
 of it stays. Only links that have DNS settings, and the default link, are
 asked about in systemd-resolved. A command that wants fresh details waits for
 them 4 seconds at most. After a Wi-Fi scan is asked for, the list is read
-again each second, up to 10 times, without holding up the command.
+again each second until the scan is done, up to 10 times, without holding up
+the command.
+
+Two Wi-Fi networks may share a name, as an open twin beside yours does. A
+join is for the one with the security it was asked for, else for one that is
+saved, and for an open one last.
 
 WireGuard links come from the kernel, so they are followed also when
 openvpn3's sessions cannot be read. Bringing one up or down shows as
