@@ -866,11 +866,19 @@ fn link_dns(d: &Shared, p: &tablet_core::config::Profile, device: &str, r: &mut 
         // Keep DefaultRoute-only refusals under a separate key so an older polkit
         // rule omitting set-default-route never blocks allowed DNS/zone changes.
         let dr_key = format!("dr-only:{}", p.name);
-        let dr_attempt = format!("{device} dr={want_dr:?}");
+        // The next connection's tun0 is another link, and may be let.
+        #[cfg(target_os = "linux")]
+        let link = crate::driver::dbus::ifindex(device);
+        #[cfg(not(target_os = "linux"))]
+        let link: Option<i32> = None;
+        let dr_attempt = format!("{device} {link:?} dr={want_dr:?}");
         let (key, attempt) = if dr_only {
             (dr_key.clone(), dr_attempt.clone())
         } else {
-            (p.name.clone(), format!("{device} {servers:?} {domains:?}"))
+            (
+                p.name.clone(),
+                format!("{device} {link:?} {servers:?} {domains:?}"),
+            )
         };
         let refused = d.lock().refused_dns.get(&key).cloned();
         match refused.filter(|(a, _)| *a == attempt) {
