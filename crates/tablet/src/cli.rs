@@ -723,6 +723,9 @@ fn bar() -> Result<i32> {
                             if paths::exe_replaced() {
                                 break;
                             }
+                            if unread() {
+                                return Ok(0);
+                            }
                             // One that hangs knows nothing of the tunnel.
                             let up = tablet_core::protocol::request_within(
                                 &Request::Ping,
@@ -752,8 +755,29 @@ fn bar() -> Result<i32> {
             Err(_) => {}
         }
         print(&offline, &mut last)?;
+        if unread() {
+            return Ok(0);
+        }
         std::thread::sleep(Duration::from_secs(2));
     }
+}
+
+/// Whoever read our output is gone. A lamp that does not change writes
+/// nothing, so no broken pipe would ever say so, and a bar that crashed left
+/// one of these behind each time.
+fn unread() -> bool {
+    #[cfg(unix)]
+    {
+        let mut p = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, and no waiting.
+        unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents & libc::POLLERR != 0 }
+    }
+    #[cfg(not(unix))]
+    false
 }
 
 fn snapshot() -> Option<Snapshot> {
