@@ -133,6 +133,10 @@ pub struct Ask {
     pub accepted: bool,
     /// When, in Unix seconds.
     pub accepted_at: f64,
+    /// How often the profile's phase had changed by then: only what comes of
+    /// it after that settles the request.
+    #[serde(skip)]
+    pub turn: u64,
 }
 
 /// A profile that went red, remembered across a daemon's restart: red

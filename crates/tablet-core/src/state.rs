@@ -676,7 +676,10 @@ impl Model {
         let before = self.paths_of(profile);
         self.starts += 1;
         let id = self.starts;
-        let t = self.tracks.entry(profile.to_string()).or_default();
+        // The config may have lost it since the click.
+        let Some(t) = self.tracks.get_mut(profile) else {
+            return Err(Phase::Off);
+        };
         if t.start.is_some() || (only_if_off && t.phase != Phase::Off) {
             return Err(t.phase);
         }
@@ -922,6 +925,7 @@ impl Model {
         // Connected, only not checked yet: there is nothing to say yes to.
         a.accepted = self.phase(&a.profile) == Phase::Held;
         a.accepted_at = a.at;
+        a.turn = self.turn(&a.profile);
         let id = a.id;
         let notify = self.cfg.network.notify && !a.accepted;
         let req_who = if a.requester.is_empty() {
@@ -947,10 +951,17 @@ impl Model {
     /// You said Connect to a request: the profile to connect. `None` when
     /// it is not waiting (any more).
     pub fn accept(&mut self, id: u64, now: f64) -> Option<String> {
-        let a = self.asks.iter_mut().find(|a| a.id == id)?;
+        let at = self.asks.iter().position(|a| a.id == id && !a.accepted)?;
+        let turn = self.turn(&self.asks[at].profile);
+        let a = &mut self.asks[at];
         a.accepted = true;
+        a.turn = turn;
         a.accepted_at = now + self.offset;
         Some(a.profile.clone())
+    }
+
+    fn turn(&self, profile: &str) -> u64 {
+        self.tracks.get(profile).map(|t| t.turn).unwrap_or(0)
     }
 
     /// Takes a request off the list (declined, failed, or its agent stopped
@@ -1283,7 +1294,7 @@ impl Model {
             {
                 // Connected, and nobody is left to wait for.
                 settled.push((a.id, Err(format!("{} is connected, but {why}", a.profile))));
-            } else if a.accepted && v.since >= a.accepted_at {
+            } else if a.accepted && self.turn(&a.profile) > a.turn {
                 // What you said yes to did not work out.
                 let why = v.reason.clone().unwrap_or_default();
                 match v.phase {
@@ -3745,6 +3756,32 @@ ovpn = "/home/user/beta.ovpn"
     }
 
     #[test]
+    fn an_answered_request_is_no_longer_waiting() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        m.refresh(0.0);
+        let id = ask(&mut m);
+        assert_eq!(m.accept(id, 1.0), Some("work".into()));
+        assert_eq!(m.accept(id, 2.0), None);
+    }
+
+    #[test]
+    fn a_request_settles_when_the_clock_is_set_back() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.set_clock(1_000_000.0);
+        sessions(&mut m, vec![], 0.0);
+        m.refresh(0.0);
+        let id = ask(&mut m);
+        m.accept(id, 10.0);
+        let start = begin(&mut m, 10.0);
+        m.refresh(10.0);
+        // NTP takes a minute off.
+        m.set_clock(999_940.0);
+        m.start_failed("work", start, "New tunnel did not respond".into());
+        assert!(matches!(resolved(&m.refresh(15.0), id), Some(Err(_))));
+    }
+
+    #[test]
     fn wireguard_has_a_history_when_openvpn3_cannot_be_read() {
         let mut m = Model::new(wg_cfg(), None, vec![], vec![]);
         let r = m.begin_read();
@@ -3874,6 +3911,17 @@ ovpn = "/home/user/beta.ovpn"
             .collect();
         let e = serde_json::to_string(&said).unwrap();
         assert!(!e.contains("u001b") && !e.contains('\u{202e}'), "{e:?}");
+    }
+
+    #[test]
+    fn a_start_of_a_profile_that_is_gone_is_not_under_way_forever() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        // The config lost it between the click and this.
+        let _ = m.begin_start("gone", true, 0.0);
+        m.refresh(1.0);
+        m.refresh(100_000.0);
+        assert!(!m.any_start(), "an upgrade waits for it");
+        assert!(!m.has_timers());
     }
 
     #[test]

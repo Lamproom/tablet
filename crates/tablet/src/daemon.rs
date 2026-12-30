@@ -1052,6 +1052,9 @@ fn launch(d: &Shared, profile: &str, only_if_off: bool) -> Result<()> {
         let id = match st.m.begin_start(profile, only_if_off, mono()) {
             Ok(id) => id,
             Err(Phase::Held) => return Err(anyhow!("{profile} is already connected")),
+            Err(_) if st.m.cfg.profile(profile).is_none() => {
+                return Err(anyhow!(no_profile(&st.m.cfg, profile)));
+            }
             Err(_) => return Err(anyhow!("{profile} is already connecting")),
         };
         let old = st.children.remove(profile);
@@ -1115,6 +1118,9 @@ fn launch_wg(d: &Shared, profile: &str, wg: &str, only_if_off: bool) -> Result<(
         let id = match st.m.begin_start(profile, only_if_off, mono()) {
             Ok(id) => id,
             Err(Phase::Held) => return Err(anyhow!("{profile} is already connected")),
+            Err(_) if st.m.cfg.profile(profile).is_none() => {
+                return Err(anyhow!(no_profile(&st.m.cfg, profile)));
+            }
             Err(_) => return Err(anyhow!("{profile} is already connecting")),
         };
         refresh(d, &mut st);
