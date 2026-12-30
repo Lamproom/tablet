@@ -784,7 +784,7 @@ impl Model {
         let t = self.tracks.get_mut(profile)?;
         t.start = None;
         t.start_error = None;
-        t.back = !t.before.is_empty();
+        t.back = t.before.iter().any(|b| !dead.contains(b));
         t.before.retain(|b| dead.contains(b));
         t.stopping = (!dead.is_empty()).then_some(now);
         t.phase = Phase::Off;
@@ -1440,11 +1440,22 @@ fn derive(
         Kind::SignIn => (Phase::SignIn, Some(s.status.describe())),
         Kind::Failed => (Phase::Failed, failure),
         Kind::Ended if red => (Phase::Failed, t.reason.clone()),
-        // Found ending: whatever it was, it is nobody's news.
-        Kind::Ended if replaced => match t.phase {
-            Phase::Failed | Phase::Dropped => (t.phase, t.reason.clone()),
-            _ => (Phase::Off, None),
-        },
+        // Found ending, or ended on purpose, and still there: it is nobody's
+        // news, unless it is what a connect came to.
+        Kind::Ended
+            if t.start.is_none()
+                && (replaced || matches!(t.phase, Phase::Off | Phase::Dropped)) =>
+        {
+            match t.phase {
+                Phase::Failed | Phase::Dropped => (t.phase, t.reason.clone()),
+                // The one that was up went, and left this one.
+                Phase::Held | Phase::Stale | Phase::Reconnecting => (
+                    Phase::Dropped,
+                    Some("the session ended without being asked to".into()),
+                ),
+                _ => (Phase::Off, None),
+            }
+        }
         Kind::Ended if was_up => (
             Phase::Dropped,
             Some(format!("openvpn3: {}", s.status.describe())),
@@ -1476,7 +1487,8 @@ fn derive(
                 };
                 return (
                     Phase::Failed,
-                    Some(if late {
+                    // One that is red keeps the reason it has.
+                    Some(if late && !red {
                         format!("still {doing} after {}", crate::text::span(waited))
                     } else {
                         // Red until it connects after all, or you act.
@@ -3397,6 +3409,119 @@ ovpn = "/home/user/beta.ovpn"
         assert_eq!(m.snap.word, "");
     }
 
+    fn status_is(m: &mut Model, path: &str, minor: u32) {
+        m.status(
+            path,
+            Status {
+                major: 2,
+                minor,
+                message: String::new(),
+            },
+        );
+    }
+
+    fn notified(e: &[Effect]) -> Vec<String> {
+        e.iter()
+            .filter_map(|x| match x {
+                Effect::Notify(n) => Some(n.summary.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_session_found_ending_stays_nobodys_news() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        m.refresh(0.0);
+        // Started and ended by hand; first seen on its way out.
+        let s = session("/s/1", minor::CONN_DISCONNECTING, 1.0);
+        sessions(&mut m, vec![s], 2.0);
+        m.refresh(2.0);
+        assert_eq!(phase(&m), Phase::Off);
+        let e = m.refresh(2.5);
+        assert_eq!(phase(&m), Phase::Off, "{:?}", m.snap.profiles[0].reason);
+        assert!(whats(&e).is_empty());
+    }
+
+    #[test]
+    fn a_dropped_profile_stays_dropped_for_the_next_daemon() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        status_is(&mut m, "/s/1", minor::CONN_DISCONNECTED);
+        let red = m
+            .refresh(10.0)
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Red(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(phase(&m), Phase::Dropped);
+        let reason = m.snap.profiles[0].reason.clone();
+        // The next daemon finds the dead session still there.
+        let mut m = Model::new(cfg(), None, vec![], red);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_DISCONNECTED, 1.0)],
+            20.0,
+        );
+        m.refresh(20.0);
+        assert_eq!(phase(&m), Phase::Dropped);
+        let e = m.refresh(25.0);
+        assert_eq!(phase(&m), Phase::Dropped, "{:?}", m.snap.profiles[0].reason);
+        assert_eq!(m.snap.profiles[0].reason, reason);
+        assert!(whats(&e).is_empty(), "{:?}", whats(&e));
+    }
+
+    #[test]
+    fn red_is_written_once() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        status_is(&mut m, "/s/1", minor::CONN_RECONNECTING);
+        m.refresh(10.0);
+        let (mut red, mut bar) = (0, 0);
+        let mut t = 10.0;
+        while t < 10.0 + 3600.0 {
+            t += 5.0;
+            for e in m.refresh(t) {
+                match e {
+                    Effect::Red(_) => red += 1,
+                    Effect::Bar(_) => bar += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(phase(&m), Phase::Failed);
+        assert_eq!((red, bar), (1, 1), "red.json writes, bar lines in an hour");
+    }
+
+    #[test]
+    fn a_dismissed_profile_still_has_a_history() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        let dead = session("/s/1", minor::CONN_AUTH_FAILED, 0.0);
+        sessions(&mut m, vec![dead.clone()], 0.0);
+        m.refresh(0.0);
+        assert_eq!(phase(&m), Phase::Failed);
+        // Reconnect: the old one is still going when the new one fails.
+        let id = begin(&mut m, 1.0);
+        m.refresh(1.0);
+        m.start_failed("work", id, "New tunnel did not respond".into());
+        m.refresh(2.0);
+        assert_eq!(m.ack("work", 3.0), Some(vec!["/s/1".to_string()]));
+        m.refresh(3.0);
+        sessions(&mut m, vec![], 4.0);
+        m.refresh(4.0);
+        assert_eq!(phase(&m), Phase::Off);
+        // The next connect fails too, and that is news.
+        let id = begin(&mut m, 60.0);
+        m.refresh(60.0);
+        m.start_failed("work", id, "New tunnel did not respond".into());
+        let e = m.refresh(61.0);
+        assert_eq!(phase(&m), Phase::Failed);
+        assert_eq!(whats(&e), vec!["failed"]);
+    }
+
     #[test]
     fn a_disconnect_shows_while_a_check_runs() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
@@ -3421,6 +3546,55 @@ ovpn = "/home/user/beta.ovpn"
             })
             .collect();
         assert!(lines.is_empty(), "{} lines in 50 s", lines.len());
+    }
+
+    #[test]
+    fn a_start_whose_session_ended_at_once_failed() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        m.refresh(0.0);
+        let id = ask(&mut m);
+        m.accept(id, 1.0);
+        begin(&mut m, 1.0);
+        m.refresh(1.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_DISCONNECTED, 1.5)],
+            2.0,
+        );
+        let e = m.refresh(2.0);
+        assert_eq!(phase(&m), Phase::Failed);
+        assert!(
+            matches!(resolved(&e, id), Some(Err(why)) if !why.contains("cancelled")),
+            "{:?}",
+            resolved(&e, id)
+        );
+    }
+
+    #[test]
+    fn a_drop_beside_a_dead_session_is_a_drop() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        let dead = session("/s/0", minor::CONN_DISCONNECTED, 0.0);
+        let live = session("/s/1", minor::CONN_CONNECTED, 5.0);
+        sessions(&mut m, vec![dead.clone(), live], 6.0);
+        m.refresh(6.0);
+        assert_eq!(phase(&m), Phase::Held);
+        sessions(&mut m, vec![dead], 60.0);
+        m.refresh(60.0);
+        assert_eq!(phase(&m), Phase::Dropped);
+    }
+
+    #[test]
+    fn a_disconnected_session_that_lingers_is_not_a_drop() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        m.stopping("work", 1.0);
+        status_is(&mut m, "/s/1", minor::CONN_DISCONNECTED);
+        m.refresh(1.5);
+        assert_eq!(phase(&m), Phase::Off);
+        let e = m.refresh(17.0);
+        assert_eq!(phase(&m), Phase::Off, "you disconnected it");
+        assert!(notified(&e).is_empty());
     }
 
     #[test]
@@ -3449,5 +3623,16 @@ ovpn = "/home/user/beta.ovpn"
             .collect();
         let e = serde_json::to_string(&said).unwrap();
         assert!(!e.contains("u001b") && !e.contains('\u{202e}'), "{e:?}");
+    }
+
+    #[test]
+    fn off_since_it_was_dismissed() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        sessions(&mut m, vec![], 10.0);
+        m.refresh(10.0);
+        assert_eq!(m.ack("work", 500.0), Some(vec![]));
+        m.refresh(500.0);
+        assert_eq!(m.snap.profiles[0].since, 500.0);
     }
 }
