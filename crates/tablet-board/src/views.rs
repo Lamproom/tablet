@@ -526,7 +526,7 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
                     2 => "open",
                     _ => "wpa2",
                 };
-                let raw_pw = p_in.text().to_string();
+                let raw_pw = String::from(p_in.text());
                 p_in.set_text("");
                 let passphrase = if security == "open" || raw_pw.is_empty() {
                     None
@@ -816,7 +816,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                 pw_in.set_show_peek_icon(true);
                 pw_in.set_placeholder_text(Some("Passphrase"));
                 if let Some(draft) = d.take_wifi_pw_draft() {
-                    pw_in.set_text(&draft);
+                    pw_in.set_text(draft.as_str());
                 }
                 let auto_chk = gtk::CheckButton::with_label("Auto-connect");
                 auto_chk.set_active(d.take_wifi_auto_draft().unwrap_or(true));
@@ -840,7 +840,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                     Rc::new(move || {
                         let passphrase = if need_pw {
                             p_in.upgrade().and_then(|p| {
-                                let raw = p.text().to_string();
+                                let raw = String::from(p.text());
                                 p.set_text("");
                                 (!raw.is_empty()).then(|| SecretString::new(raw))
                             })

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use tablet_core::config::Config;
 use tablet_core::model::{Phase, ProfileView, Snapshot};
 use tablet_core::network::{WifiNetwork, WifiSecurity};
-use tablet_core::protocol::{Event, Request};
+use tablet_core::protocol::{Event, Request, SecretString};
 use tablet_core::route::{TraceReport, TraceStage};
 use tablet_core::text::{ago, bytes, day_heading, hhmm, rate, span, when};
 use tablet_core::view::{self, Act};
@@ -463,7 +463,7 @@ pub struct Board {
     wifi_count: RefCell<Option<gtk::Label>>,
     wifi_filter_entry: RefCell<Option<gtk::SearchEntry>>,
     wifi_pw: RefCell<Option<gtk::PasswordEntry>>,
-    wifi_pw_draft: RefCell<Option<String>>,
+    wifi_pw_draft: RefCell<Option<SecretString>>,
     wifi_auto: RefCell<Option<gtk::CheckButton>>,
     wifi_auto_draft: Cell<Option<bool>>,
     wifi_focus_form: Cell<bool>,
@@ -960,7 +960,7 @@ impl Board {
 
     pub(crate) fn stash_wifi_pw_draft(&self) {
         if let Some(pw) = self.wifi_pw.borrow().as_ref() {
-            let txt = pw.text().to_string();
+            let txt = SecretString::new(pw.text().into());
             if !txt.is_empty() {
                 *self.wifi_pw_draft.borrow_mut() = Some(txt);
             }
@@ -970,7 +970,7 @@ impl Board {
         }
     }
 
-    pub(crate) fn take_wifi_pw_draft(&self) -> Option<String> {
+    pub(crate) fn take_wifi_pw_draft(&self) -> Option<SecretString> {
         self.wifi_pw_draft.borrow_mut().take()
     }
 

@@ -384,9 +384,13 @@ pub fn request_for(req: &Request, timeout: Duration) -> Result<Reply> {
 }
 
 fn exchange(mut s: crate::transport::Stream, req: &Request) -> Result<Reply> {
-    let mut line = serde_json::to_string(req)?;
-    line.push('\n');
-    s.write_all(line.as_bytes())?;
+    // It may carry a passphrase. With room for all of it, no half of it stays
+    // behind where it grew.
+    let mut line = Vec::with_capacity(4096);
+    serde_json::to_writer(&mut line, req)?;
+    line.push(b'\n');
+    let line = SecretString::new(String::from_utf8(line)?);
+    s.write_all(line.as_str().as_bytes())?;
     let mut reader = BufReader::new(s);
     let mut out = String::new();
     match reader.read_line(&mut out) {
