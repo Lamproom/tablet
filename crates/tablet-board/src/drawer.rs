@@ -873,6 +873,10 @@ impl Board {
         self.offer(name);
     }
 
+    pub(crate) fn clear_tickers(&self) {
+        self.tickers.borrow_mut().clear();
+    }
+
     /// Keeps a label's text up to date without a rebuild, every second.
     pub(crate) fn keep_current(
         self: &Rc<Self>,

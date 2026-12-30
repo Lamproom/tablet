@@ -652,6 +652,7 @@ pub fn refresh_wifi_in_place(d: &Rc<Board>, s: &Snapshot) {
 fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Label, s: &Snapshot) {
     d.set_wifi_pw(None);
     d.set_wifi_auto(None);
+    d.clear_tickers();
     let w = &s.network.wifi;
     let online = d.is_online();
     let filter = d.wifi_filter().to_ascii_lowercase();
@@ -733,7 +734,11 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
             }
             badges.push(kit::badge(net.security.label(), None).upcast());
             if let Some(rate) = w.active_rate_mbps {
-                badges.push(kit::badge(&format!("{rate} Mb/s"), Some(Status::Idle)).upcast());
+                let b = kit::badge(&format!("{rate} Mb/s"), Some(Status::Idle));
+                d.keep_current(&b, |s| {
+                    Some(format!("{} Mb/s", s.network.wifi.active_rate_mbps?))
+                });
+                badges.push(b.upcast());
             }
             if net.auto_connect {
                 badges.push(kit::badge("Auto", Some(Status::Go)).upcast());
