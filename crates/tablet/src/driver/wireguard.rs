@@ -3,14 +3,14 @@
 
 use anyhow::{Result, anyhow};
 use std::collections::BTreeMap;
-use std::io::{Read, Seek};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use tablet_core::config::Config;
 use tablet_core::network::LinkKind;
 use tablet_core::openvpn::{Session, Status, minor};
-use tablet_core::{paths, text};
+use tablet_core::text;
 
 /// Builds synthetic `Session` entries for active WireGuard links matching
 /// configured `wg` profiles so probes, DNS checks, `why`, and `need` work
@@ -81,7 +81,7 @@ fn run_ok(prog: &str, args: &[&str]) -> Result<()> {
     // Its errors go to a file, not a pipe: what a `PostUp` leaves running holds
     // a pipe open for good, and a daemon that goes would break it and kill
     // `wg-quick` halfway, with its link still there.
-    let mut said = unnamed().ok();
+    let said = unnamed().ok();
     let err = said.as_ref().and_then(|f| f.try_clone().ok());
     let status = Command::new(prog)
         .args(args)
@@ -93,13 +93,15 @@ fn run_ok(prog: &str, args: &[&str]) -> Result<()> {
     if status.success() {
         return Ok(());
     }
-    let mut out = vec![];
-    if let Some(f) = &mut said
-        && f.rewind().is_ok()
-    {
-        let _ = f.read_to_end(&mut out);
-    }
-    let why = reason(&String::from_utf8_lossy(&out));
+    const MAX_ERR: u64 = 64 * 1024;
+    let out = said.and_then(|f| {
+        let len = f.metadata().ok()?.len();
+        let off = len.saturating_sub(MAX_ERR);
+        let mut out = vec![0; (len - off) as usize];
+        f.read_exact_at(&mut out, off).ok()?;
+        Some(out)
+    });
+    let why = reason(&String::from_utf8_lossy(&out.unwrap_or_default()));
     Err(anyhow!(if why.is_empty() {
         format!("{prog} exited with {status}")
     } else {
@@ -107,16 +109,19 @@ fn run_ok(prog: &str, args: &[&str]) -> Result<()> {
     }))
 }
 
-/// A file of ours that has no name, so it is gone with whoever has it open.
+/// A file of ours that is only in memory, and gone with whoever has it open.
+/// Not on a disk: `wg-quick` says each step first and stops where it cannot,
+/// so a full one would leave its link half up, or up for good.
 fn unnamed() -> std::io::Result<std::fs::File> {
-    let dir = paths::state_dir();
-    paths::private_dir(&dir)?;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_TMPFILE)
-        .open(dir)
+    // SAFETY: the name is a C string, and a descriptor that is not negative is
+    // a new one nobody else owns.
+    unsafe {
+        let fd = libc::memfd_create(c"tablet-wg-quick".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(std::fs::File::from_raw_fd(fd))
+    }
 }
 
 /// Why `wg-quick` failed, from what it said, for the history and the bar:
