@@ -479,7 +479,26 @@ impl Model {
             }
         }
         for s in self.sessions.values_mut() {
-            s.profile = claims.get(&s.config_name).cloned().flatten();
+            // One read since the claims were worked out has the old config's,
+            // until the scan that follows.
+            if let Some(claim) = claims.get(&s.config_name).filter(|_| !s.foreign) {
+                s.profile = claim.clone();
+            }
+        }
+        for (name, t) in &mut self.tracks {
+            // Still there, and no longer this profile's: it did not drop.
+            if t.path
+                .as_ref()
+                .and_then(|p| self.sessions.get(p))
+                .is_some_and(|s| s.profile.as_ref() != Some(name))
+            {
+                t.path = None;
+                if !matches!(t.phase, Phase::Failed | Phase::Dropped) {
+                    t.phase = Phase::Off;
+                    t.turn += 1;
+                    t.since = self.snap.now;
+                }
+            }
         }
         self.sync_tracks();
         true
@@ -3614,6 +3633,46 @@ ovpn = "/home/user/beta.ovpn"
     }
 
     #[test]
+    fn moving_the_ovpn_is_not_a_drop() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        let mut c = cfg();
+        c.profiles[0].ovpn = "/home/user/vpn/work.ovpn".into();
+        let claims = [("/home/user/work.ovpn".to_string(), None)];
+        assert!(m.reload(c, &claims.into_iter().collect()));
+        let e = m.refresh(1.0);
+        assert_eq!(m.snap.others.len(), 1, "the session is still up");
+        assert_ne!(phase(&m), Phase::Dropped, "{:?}", m.snap.profiles[0].reason);
+        assert!(notified(&e).is_empty(), "{:?}", notified(&e));
+    }
+
+    #[test]
+    fn a_request_settles_when_its_session_is_somebody_elses_now() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        // Up, not proven yet: it waits for the first check.
+        checked(&mut m, "/s/1", report(false));
+        let id = m
+            .ask(Ask {
+                profile: "work".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        m.refresh(0.5);
+        assert_eq!(m.snap.asks.len(), 1, "still waiting");
+        let mut c = cfg();
+        c.profiles[0].ovpn = "/home/user/vpn/work.ovpn".into();
+        let claims = [("/home/user/work.ovpn".to_string(), None)];
+        m.reload(c, &claims.into_iter().collect());
+        let e = m.refresh(1.0);
+        assert!(
+            e.iter()
+                .any(|x| matches!(x, Effect::Resolve(i, Err(_)) if *i == id)),
+            "{e:?}"
+        );
+    }
+
+    #[test]
     fn a_wireguard_connect_after_a_cancel_comes_up() {
         // The path of a WireGuard link is the same for every start.
         let wg = |at: f64| session("wg:wg0", minor::CONN_CONNECTED, at);
@@ -3883,6 +3942,41 @@ ovpn = "/home/user/beta.ovpn"
             !whats(&e).contains(&"recovered".to_string()),
             "the network was lost, nothing answered"
         );
+    }
+
+    #[test]
+    fn a_session_the_reload_did_not_see_keeps_its_profile() {
+        // Read while the daemon asked the file system about the others.
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        let mut c = cfg();
+        c.checks.every = 60;
+        m.reload(c, &BTreeMap::new());
+        m.refresh(1.0);
+        assert_eq!(phase(&m), Phase::Held);
+    }
+
+    #[test]
+    fn another_users_session_stays_theirs_after_a_reload() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        let mut s = session("/s/9", minor::CONN_CONNECTED, 0.0);
+        s.owner = Some(1001);
+        s.profile = None;
+        s.foreign = true;
+        sessions(&mut m, vec![s], 0.0);
+        m.refresh(0.0);
+        assert_eq!(phase(&m), Phase::Off);
+        // As `reload_config` does it.
+        let mut c = cfg();
+        c.checks.every = 60;
+        let claims = m
+            .config_names()
+            .into_iter()
+            .map(|n| (n.clone(), c.claim(&n)))
+            .collect();
+        m.reload(c, &claims);
+        m.refresh(1.0);
+        assert_eq!(phase(&m), Phase::Off);
     }
 
     #[test]

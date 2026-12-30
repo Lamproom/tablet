@@ -284,6 +284,7 @@ impl Live {
             backend_pid: 0,
             owner: None,
             profile: None,
+            foreign: false,
         }
     }
 }

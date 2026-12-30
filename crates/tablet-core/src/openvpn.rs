@@ -381,6 +381,9 @@ pub struct Session {
     /// telling two paths to one file apart asks the file system.
     #[serde(skip)]
     pub profile: Option<String>,
+    /// Another user's: no profile claims it, whatever it is called.
+    #[serde(skip)]
+    pub foreign: bool,
 }
 
 impl Session {
@@ -433,6 +436,7 @@ impl Session {
                 .unwrap_or_default() as u32,
             owner: p.get("owner").and_then(Value::as_u64).map(|o| o as u32),
             profile: None,
+            foreign: false,
         }
     }
 

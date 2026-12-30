@@ -418,10 +418,9 @@ fn carry_out(d: &Shared, st: &mut State, effects: Vec<Effect>) {
 /// never under the lock.
 fn claimed(d: &Shared, mut s: tablet_core::openvpn::Session) -> tablet_core::openvpn::Session {
     let cfg = d.lock().m.cfg.clone();
-    s.profile = cfg
-        .claim(&s.config_name)
-        // Another user's session is not one of these, whatever it is called.
-        .filter(|_| s.owner.is_none_or(|o| Some(o) == uid()));
+    // Another user's session is not one of these, whatever it is called.
+    s.foreign = !s.owner.is_none_or(|o| Some(o) == uid());
+    s.profile = cfg.claim(&s.config_name).filter(|_| !s.foreign);
     s
 }
 
