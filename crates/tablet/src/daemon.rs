@@ -1181,10 +1181,12 @@ fn launch_wg(d: &Shared, profile: &str, wg: &str, only_if_off: bool) -> Result<(
     static LAUNCH: Mutex<()> = Mutex::new(());
     let _turn = LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
     let had = {
-        let st = d.lock();
+        let mut st = d.lock();
         if st.m.cancelled(profile, id) {
+            st.m.undone(profile);
             return Err(anyhow!("connecting {profile} was cancelled"));
         }
+        st.m.its_turn(profile, id);
         !st.m.paths_of(profile).is_empty()
     };
     if had {
@@ -1205,13 +1207,18 @@ fn launch_wg(d: &Shared, profile: &str, wg: &str, only_if_off: bool) -> Result<(
     if st.m.cancelled(profile, id) {
         if up.is_ok() {
             // It may have been seen by now, and its going is what you asked.
-            st.m.stopping(profile, mono());
+            // A newer connect that waits for that is not cancelled with it.
+            if !st.m.connecting(profile) {
+                st.m.stopping(profile, mono());
+            }
             drop(st);
             if let Err(e) = wireguard::down(wg) {
                 log!("tablet: {profile}: taking down a cancelled connect: {e:#}");
             }
             look();
+            st = d.lock();
         }
+        st.m.undone(profile);
         return Err(anyhow!("connecting {profile} was cancelled"));
     }
     let there = !st.m.paths_of(profile).is_empty();

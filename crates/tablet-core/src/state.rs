@@ -81,6 +81,11 @@ struct Start {
     at: f64,
     /// When the CLI exited.
     exited: Option<f64>,
+    /// A WireGuard one, whatever the config says by now.
+    wg: bool,
+    /// It waits until a cancelled one is taken down: the link there is
+    /// meanwhile is that one's.
+    waits: bool,
 }
 
 /// The daemon's memory of one profile between refreshes.
@@ -124,6 +129,9 @@ struct Track {
     strays: Option<(f64, Vec<String>)>,
     /// The last start that was cancelled.
     cancelled: u64,
+    /// That was a WireGuard one, and nobody has taken down yet what it still
+    /// brings up.
+    undoing: bool,
     checks: Option<Report>,
     /// Checks in a row in which no probe answered through the tunnel.
     fails: u32,
@@ -693,6 +701,7 @@ impl Model {
         now: f64,
     ) -> Result<u64, Phase> {
         let before = self.paths_of(profile);
+        let wg = self.cfg.profile(profile).is_some_and(Profile::is_wg);
         self.starts += 1;
         let id = self.starts;
         // The config may have lost it since the click.
@@ -707,6 +716,8 @@ impl Model {
             id,
             at: now,
             exited: None,
+            wg,
+            waits: wg,
         });
         t.start_error = None;
         t.stopping = None;
@@ -722,6 +733,11 @@ impl Model {
         self.tracks.values().any(|t| t.start.is_some())
     }
 
+    /// A connect of this profile is under way.
+    pub fn connecting(&self, profile: &str) -> bool {
+        self.tracks.get(profile).is_some_and(|t| t.start.is_some())
+    }
+
     /// This connect is the one under way and nobody cancelled it.
     pub fn starting(&self, profile: &str, id: u64) -> bool {
         self.tracks
@@ -730,9 +746,30 @@ impl Model {
             .is_some_and(|s| s.id == id)
     }
 
-    /// You cancelled this connect, so what it brings up is to go again.
+    /// You cancelled this connect, or a later one, so what it brings up is to
+    /// go again.
     pub fn cancelled(&self, profile: &str, id: u64) -> bool {
-        self.tracks.get(profile).is_some_and(|t| t.cancelled == id)
+        self.tracks.get(profile).is_some_and(|t| t.cancelled >= id)
+    }
+
+    /// What a cancelled WireGuard connect brought up is taken down.
+    pub fn undone(&mut self, profile: &str) {
+        if let Some(t) = self.tracks.get_mut(profile) {
+            t.undoing = false;
+        }
+    }
+
+    /// No cancelled connect of this profile is left to take down: what comes
+    /// up now is this one's.
+    pub fn its_turn(&mut self, profile: &str, id: u64) {
+        if let Some(s) = self
+            .tracks
+            .get_mut(profile)
+            .and_then(|t| t.start.as_mut())
+            .filter(|s| s.id == id)
+        {
+            s.waits = false;
+        }
     }
 
     /// A connect failed before a session showed up. Ignored for one that
@@ -778,6 +815,7 @@ impl Model {
         let cancelled = start.is_some();
         if let Some(s) = start {
             t.cancelled = s.id;
+            t.undoing = s.wg;
             t.strays = Some((now + STRAYS_FOR, known.clone()));
         }
         t.start_error = None;
@@ -1069,10 +1107,15 @@ impl Model {
                 // What a cancelled start left behind is ended, not shown: no
                 // later start begins until none can turn up any more, so it
                 // is never that one's.
-                if t.start.is_some() && p.is_wg() {
-                    // A link has one name for every start, so it is the one
-                    // under way that brings it up.
+                if let Some(s) = &t.start
+                    && s.wg
+                {
+                    // A link has one name for every start, so whose it is goes
+                    // by whose turn it is.
                     t.strays = None;
+                    if s.waits {
+                        t.before.clone_from(&owned);
+                    }
                 }
                 if let Some((until, known)) = &mut t.strays {
                     for path in owned.iter().filter(|o| !known.contains(o)) {
@@ -1080,7 +1123,7 @@ impl Model {
                         t.before.push(path.clone());
                     }
                     known.extend(t.before.iter().cloned());
-                    if now >= *until {
+                    if now >= *until && !t.undoing {
                         t.strays = None;
                     }
                 }
@@ -3679,6 +3722,7 @@ ovpn = "/home/user/beta.ovpn"
         m.stopping("work", 2.0);
         m.refresh(2.0);
         let id = begin(&mut m, 3.0);
+        m.its_turn("work", id);
         m.refresh(3.0);
         sessions(&mut m, vec![wg(0.0)], 4.0);
         let e = m.refresh(4.0);
@@ -3692,6 +3736,78 @@ ovpn = "/home/user/beta.ovpn"
             m.refresh(t);
             assert_eq!(phase(&m), Phase::Held, "at {t}");
         }
+    }
+
+    #[test]
+    fn a_connect_cancelled_before_another_one_stays_cancelled() {
+        let mut m = Model::new(wg_cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        m.refresh(0.0);
+        let first = begin(&mut m, 1.0);
+        m.stopping("work", 2.0);
+        let second = begin(&mut m, 3.0);
+        m.stopping("work", 4.0);
+        assert!(m.cancelled("work", second));
+        assert!(m.cancelled("work", first), "its link would stay up");
+    }
+
+    #[test]
+    fn a_cancelled_wireguard_link_is_not_the_next_connect_s() {
+        let mut m = Model::new(wg_cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        m.refresh(0.0);
+        begin(&mut m, 1.0);
+        m.stopping("work", 2.0);
+        m.refresh(2.0);
+        let a = ask(&mut m);
+        m.accept(a, 3.0).unwrap();
+        let second = begin(&mut m, 3.0);
+        m.refresh(3.0);
+        // The first one's link comes up after all, and will be taken down.
+        let link = || vec![session("wg:wg0", minor::CONN_CONNECTED, 0.0)];
+        sessions(&mut m, link(), 4.0);
+        let e = m.refresh(4.0);
+        assert_eq!(phase(&m), Phase::Starting);
+        assert_eq!(resolved(&e, a), None, "its command would run on it");
+        let r = m.begin_read();
+        m.wireguard(r, vec![], 5.0);
+        m.refresh(5.0);
+        assert!(m.starting("work", second));
+        m.its_turn("work", second);
+        let r = m.begin_read();
+        m.wireguard(r, link(), 6.0);
+        let e = m.refresh(6.0);
+        assert_eq!(phase(&m), Phase::Held);
+        assert_eq!(resolved(&e, a), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_cancelled_wireguard_link_that_is_late_is_nobody_s_tunnel() {
+        let mut m = Model::new(wg_cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        m.refresh(0.0);
+        let a = ask(&mut m);
+        begin(&mut m, 1.0);
+        m.refresh(1.0);
+        m.stopping("work", 2.0);
+        for t in [2.0, 6.0, 20.0] {
+            m.refresh(t);
+        }
+        // `wg-quick` took its time; `launch_wg` is about to take it down.
+        let r = m.begin_read();
+        m.wireguard(r, vec![session("wg:wg0", minor::CONN_CONNECTED, 0.0)], 21.0);
+        let e = m.refresh(21.0);
+        assert_eq!(phase(&m), Phase::Off);
+        assert_eq!(resolved(&e, a), None, "its command would run on it");
+        m.undone("work");
+        let r = m.begin_read();
+        m.wireguard(r, vec![], 22.0);
+        assert!(whats(&m.refresh(22.0)).is_empty());
+        // The next one that is there is a tunnel again.
+        let r = m.begin_read();
+        m.wireguard(r, vec![session("wg:wg0", minor::CONN_CONNECTED, 0.0)], 30.0);
+        m.refresh(30.0);
+        assert_eq!(phase(&m), Phase::Held);
     }
 
     #[test]
