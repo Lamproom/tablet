@@ -58,20 +58,40 @@ pub enum Route {
     Unknown,
 }
 
+fn is_ipv6(s: &str) -> bool {
+    let address = s.split('%').next().unwrap_or(s);
+    address.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
 /// The host part of what an agent may paste: a URL, `host:port` or a bare
 /// name.
 pub fn host_of(s: &str) -> String {
     let s = s.trim();
-    let s = s.split("://").nth(1).unwrap_or(s);
-    let s = s.split(['/', '?', '#']).next().unwrap_or(s);
-    let s = s.rsplit('@').next().unwrap_or(s);
+    let s = match s.split_once("://") {
+        // A URL's password may have an `@` in it.
+        Some((_, url)) => {
+            let host = url.split(['/', '?', '#']).next().unwrap_or(url);
+            host.rsplit('@').next().unwrap_or(host)
+        }
+        None => {
+            let s = s.split(['/', '?', '#']).next().unwrap_or(s);
+            let last = s.rsplit('@').next().unwrap_or(s);
+            if last.starts_with('[') || is_ipv6(last) {
+                last
+            } else {
+                // The user ends at the last `@` before scp's path, which may
+                // have more of them, and of colons.
+                let host = s.split(':').next().unwrap_or(s);
+                host.rsplit('@').next().unwrap_or(host)
+            }
+        }
+    };
     let s = if let Some(rest) = s.strip_prefix('[') {
         rest.split(']').next().unwrap_or(rest)
     } else {
-        // `host:port`, or scp's `host:path`; a bare IPv6 address has more
-        // than one colon and stays whole.
+        // `host:port`; a bare IPv6 address stays whole.
         match s.split_once(':') {
-            Some((h, rest)) if !rest.contains(':') => h,
+            Some((h, _)) if !is_ipv6(s) => h,
             _ => s,
         }
     };
@@ -341,5 +361,26 @@ zones = ["corp.example.com"]
                 zone: "corp.example.com".into()
             }
         );
+    }
+
+    #[test]
+    fn scp_paths_with_colons_and_ats() {
+        for s in [
+            "git@git.corp.example.com:group:sub/repo",
+            "git.corp.example.com:backup:2026.tar",
+            "git@git.corp.example.com:repo@v1",
+            "me@example.com@git.corp.example.com:repo",
+            "ssh://git:p@ss@git.corp.example.com:22/repo@v1",
+        ] {
+            assert_eq!(host_of(s), "git.corp.example.com", "{s}");
+        }
+        for s in [
+            "fd00::1",
+            "me@fd00::1",
+            "me@[fd00::1]:22",
+            "ssh://[fd00::1]:22/x",
+        ] {
+            assert_eq!(host_of(s), "fd00::1", "{s}");
+        }
     }
 }
