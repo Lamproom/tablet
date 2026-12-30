@@ -108,7 +108,7 @@ BUILD = NEW + ((620000, 21000), (1400000, 86000), (1100000, 52000), (900000, 400
 STALE = BUILD + tuple((v, 1200) for v in (300000, 40000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 HISTORY = (
     ("work connected", "frost", "14:32", ""),
-    ("work stale", "stop", "14:31", STALE_REASON),
+    ("work stale", "burn", "14:31", STALE_REASON),
     ("work connected", "frost", "14:28", ""),
     ("work sign in", "caution", "14:28", "waiting for the web sign-in"),
     ("work disconnected", "idle", "yesterday 18:20", ""),
@@ -139,7 +139,7 @@ HISTORY_B = replace(BACK, tab="History")
 
 def phase_class(phase: str) -> str:
     """drawer.rs phase_class()."""
-    return {"held": "frost", "off": "idle", "starting": "caution", "signin": "caution"}.get(phase, "stop")
+    return {"held": "frost", "off": "idle", "starting": "caution", "signin": "caution", "stale": "burn"}.get(phase, "stop")
 
 
 def lamp_status(lamp: str) -> tuple[str, bool]:
@@ -151,7 +151,9 @@ def lamp_status(lamp: str) -> tuple[str, bool]:
         return "idle", True
     if lamp in ("degraded", "connecting", "signin", "asking"):
         return "caution", False
-    if lamp in ("stale", "failed", "dropped", "broken"):
+    if lamp == "stale":
+        return "burn", False
+    if lamp in ("failed", "dropped", "broken"):
         return "stop", False
     return "idle", False
 
@@ -180,7 +182,7 @@ def hints(b: Board) -> str:
         keys.append("r reconnect")
     if b.phase in ("held", "stale"):
         keys.append("k check")
-    return " \u00b7 ".join(keys + ["1-4 tabs", "Esc close"])
+    return " \u00b7 ".join(keys + ["1-6 tabs", "Esc close"])
 
 
 def label(text, cls=(), **kw) -> kit.Label:

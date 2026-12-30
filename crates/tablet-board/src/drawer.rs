@@ -65,7 +65,7 @@ const DOT: &str = "\u{25cf}";
 const GRAPH_SECS: usize = 60;
 /// How long a command's message stays in the notice line, and an error.
 const NOTICE_FOR: Duration = Duration::from_secs(4);
-const ERROR_FOR: Duration = Duration::from_secs(15);
+const ERROR_FOR: Duration = bar_anchor::widgets::FLASH_ERROR;
 /// After this long without hearing from the daemon while open, ask it with
 /// `Ping` before treating it as offline.
 const QUIET_FOR: f64 = 20.0;
@@ -270,7 +270,8 @@ fn phase_tone(p: Phase) -> Status {
         Phase::Held => Status::Frost,
         Phase::Off => Status::Idle,
         Phase::Starting | Phase::Reconnecting | Phase::SignIn => Status::Caution,
-        Phase::Stale | Phase::Failed | Phase::Dropped => Status::Stop,
+        Phase::Stale => Status::Burn,
+        Phase::Failed | Phase::Dropped => Status::Stop,
     }
 }
 
@@ -282,8 +283,8 @@ fn lamp_status(lamp: &str) -> (Status, bool) {
         "lan-ok" | "wifi-ok" => (Status::Go, false),
         "unchecked" => (Status::Idle, true),
         "degraded" | "connecting" | "signin" | "asking" => (Status::Caution, false),
-        "portal" => (Status::Burn, false),
-        "stale" | "failed" | "dropped" | "broken" | "down" => (Status::Stop, false),
+        "portal" | "stale" => (Status::Burn, false),
+        "failed" | "dropped" | "broken" | "down" => (Status::Stop, false),
         _ => (Status::Idle, false),
     }
 }
@@ -575,6 +576,7 @@ impl Board {
                 d.egress_pending.set(false);
                 d.wifi_selected.borrow_mut().take();
                 d.wifi_hidden_open.set(false);
+                d.wifi_filter.borrow_mut().clear();
                 d.wifi_list.borrow_mut().take();
                 d.wifi_radio.borrow_mut().take();
                 d.wifi_count.borrow_mut().take();
@@ -1022,6 +1024,40 @@ impl Board {
         has_text || focus_in_list
     }
 
+    /// There is something Esc leaves before it closes the drawer.
+    fn nested(&self) -> bool {
+        match self.tab.get() {
+            Tab::Wifi => {
+                self.wifi_hidden_open.get()
+                    || self.wifi_selected.borrow().is_some()
+                    || !self.wifi_filter.borrow().is_empty()
+                    || self.focus_in_filter()
+            }
+            Tab::Checks => self.focus_in_why(),
+            _ => false,
+        }
+    }
+
+    /// Esc: out of a join form, then out of the filter, or out of the field
+    /// for `why`.
+    fn step_back(self: &Rc<Self>) {
+        if self.tab.get() == Tab::Wifi {
+            if self.wifi_hidden_open.get() {
+                return self.toggle_hidden_wifi();
+            }
+            if self.wifi_selected.borrow().is_some() {
+                return self.set_wifi_selected(None);
+            }
+            // Its own handler takes the empty text to the list.
+            let filter = self.wifi_filter_entry.borrow().clone();
+            if let Some(f) = filter {
+                f.set_text("");
+            }
+        }
+        gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
+        self.unfocused.set(true);
+    }
+
     fn focus_in_filter(&self) -> bool {
         self.wifi_filter_entry.borrow().as_ref().is_some_and(|fe| {
             gtk::prelude::GtkWindowExt::focus(self.drawer.window())
@@ -1233,24 +1269,35 @@ impl Board {
     }
 
     /// A key, after bar-anchor's keyboard took out chords and a held
-    /// letter's repeats. Esc closes, Tab, Shift+Tab and 1-6 switch tabs,
+    /// letter's repeats. Esc steps back, then closes, Tab, Shift+Tab and 1-6 switch tabs,
     /// the arrows move among the buttons (Enter is then the focused one's),
     /// and the letters are Tablet's own.
     fn key(self: &Rc<Self>, p: Press) -> glib::Propagation {
         let nav = p.nav(NavKeys {
             tabs: self.tabs.count(),
+            filter: self.tab.get() == Tab::Wifi && self.wifi_filter_entry.borrow().is_some(),
+            nested: self.nested(),
             ..NavKeys::default()
         });
         if let Some(nav) = nav {
             let to = match nav {
-                Nav::Close | Nav::Back => {
+                Nav::Back => {
+                    self.step_back();
+                    None
+                }
+                Nav::Close => {
                     self.drawer.close(Close::Escape);
                     None
                 }
                 Nav::Tab(i) => self.tabs.nth(i),
                 Nav::NextTab => self.tabs.step(1),
                 Nav::PrevTab => self.tabs.step(-1),
-                Nav::Filter => None,
+                Nav::Filter => {
+                    if let Some(f) = self.wifi_filter_entry.borrow().as_ref() {
+                        f.grab_focus();
+                    }
+                    None
+                }
             };
             if let Some(t) = to {
                 self.set_tab(t);
@@ -1735,6 +1782,11 @@ impl Board {
         };
         if wifi_form {
             hints.retain(|(k, _)| *k != "Enter");
+        }
+        if self.nested()
+            && let Some(esc) = hints.iter_mut().find(|(k, _)| *k == "Esc")
+        {
+            esc.1 = "back";
         }
         if *self.last_hints.borrow() != hints {
             clear(&self.footer_box);
@@ -2460,15 +2512,7 @@ impl Board {
                 let rc = sess.stat("N_RECONNECT");
                 let af = sess.stat("AUTH_FAILED");
                 let rows = [
-                    (
-                        "Bytes in / out",
-                        format!(
-                            "{} / {}",
-                            bytes(sess.stat("BYTES_IN") as f64),
-                            bytes(sess.stat("BYTES_OUT") as f64)
-                        ),
-                        None,
-                    ),
+                    ("Bytes in / out", traffic(sess), None),
                     (
                         "Server",
                         match (p.silent_for, p.phase) {
@@ -2488,7 +2532,25 @@ impl Board {
                         (kt > 0).then_some(Status::Caution),
                     ),
                 ];
-                c.append(&kit::kv(&rows));
+                let kv = kit::kv(&rows);
+                // The traffic moves on its own, so that it never takes the
+                // tab (and what is focused in it) down with it.
+                if let Some(label) = kv.child_at(1, 0).and_downcast::<gtk::Label>() {
+                    let (me, name) = (Rc::downgrade(self), p.name.clone());
+                    self.tickers.borrow_mut().push(Ticker {
+                        label,
+                        text: Box::new(move |_| {
+                            me.upgrade()
+                                .and_then(|d| {
+                                    let s = d.snap.borrow();
+                                    let x = s.as_ref()?.profile(&name)?.session.as_ref()?;
+                                    Some(traffic(x))
+                                })
+                                .unwrap_or_default()
+                        }),
+                    });
+                }
+                c.append(&kv);
                 if af > 0 {
                     c.append(&kit::mark_row(
                         if p.phase.up() { Mark::Note } else { Mark::Fail },
@@ -2647,7 +2709,8 @@ impl Board {
             let tone = match e.what.as_str() {
                 "recovered" | "repaired" => Status::Go,
                 "connected" | "reconnected" => Status::Frost,
-                "stale" | "failed" | "dropped" | "broken" => Status::Stop,
+                "stale" => Status::Burn,
+                "failed" | "dropped" | "broken" => Status::Stop,
                 "reconnecting" | "signin" => Status::Caution,
                 _ => Status::Idle,
             };
@@ -2692,6 +2755,15 @@ fn tilde(p: &str) -> String {
     tablet_core::paths::tilde(std::path::Path::new(p))
 }
 
+/// A session's bytes in and out.
+fn traffic(s: &tablet_core::openvpn::Session) -> String {
+    format!(
+        "{} / {}",
+        bytes(s.stat("BYTES_IN") as f64),
+        bytes(s.stat("BYTES_OUT") as f64)
+    )
+}
+
 /// What the current tab shows, without the clock: when this is unchanged,
 /// the tab is not rebuilt (tickers keep the times moving).
 fn signature(s: &Snapshot, tab: Tab) -> String {
@@ -2700,15 +2772,15 @@ fn signature(s: &Snapshot, tab: Tab) -> String {
     for p in &mut s.profiles {
         p.silent_for = p.silent_for.map(|q| (q / 15.0).floor());
         if let Some(sess) = &mut p.session {
-            // Counters move all the time; the Checks tab shows them to the
-            // nearest change of a whole unit at most.
-            if tab != Tab::Checks {
-                sess.stats.clear();
-            } else {
-                for v in sess.stats.values_mut() {
-                    *v /= 100_000;
-                }
-            }
+            // Counters move all the time, and a ticker shows them. Checks
+            // also says these, which change when something happened.
+            sess.stats.retain(|k, _| {
+                tab == Tab::Checks
+                    && matches!(
+                        k.as_str(),
+                        "KEEPALIVE_TIMEOUT" | "N_RECONNECT" | "AUTH_FAILED"
+                    )
+            });
         }
     }
     for o in &mut s.others {
@@ -3012,6 +3084,28 @@ mod tests {
                 board.focus_in_filter(),
                 "filter must keep focus with selected form open"
             );
+
+
+            // 3b-post. Esc leaves the join form first, then the filter, and
+            // only then would close.
+            assert!(board.nested());
+            board.step_back();
+            pump(30);
+            assert_eq!(board.wifi_selected(), None);
+            assert!(board.nested(), "the filter is still on");
+            board.step_back();
+            pump(250);
+            assert!(board.wifi_filter.borrow().is_empty());
+            assert!(!board.nested());
+            board
+                .wifi_filter_entry
+                .borrow()
+                .clone()
+                .unwrap()
+                .set_text("Lab");
+            pump(250);
+            board.set_wifi_selected(Some("Lab-WPA3".into()));
+            pump(30);
 
             // 3c. Half-typed passphrase and Auto-connect choice survive filter edit while AP remains visible.
             board

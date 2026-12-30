@@ -129,8 +129,8 @@ page) and never ends a tunnel that works, <kbd>r</kbd> reconnects (twice for
 a tunnel that works), <kbd>k</kbd> checks now, <kbd>w</kbd> jumps to Wi-Fi,
 <kbd>Tab</kbd>, <kbd>Shift</kbd>+<kbd>Tab</kbd> and <kbd>1</kbd> to
 <kbd>6</kbd> switch tabs, the arrows move among the buttons (then
-<kbd>Enter</kbd> presses the focused one), and <kbd>Esc</kbd> or a click
-outside closes it (on Hyprland 0.55 or newer with its Lua config, the click
+<kbd>Enter</kbd> presses the focused one), <kbd>/</kbd> filters the Wi-Fi list, and <kbd>Esc</kbd> steps back (out of a
+password, a form or the filter) and then closes it, as does a click outside (on Hyprland 0.55 or newer with its Lua config, the click
 still lands where you aimed it). A key that is held down counts once, and a
 button that has only just appeared ignores the click that was already on its
 way. Reconnecting a tunnel that works takes a second press on the button too.

@@ -550,7 +550,8 @@ daemon that came back that it is open (`board_visible`).
 
 The drawer redraws its clocks (durations, "checked 40s ago") every second
 while open and rebuilds a tab only when what it shows changed, so hover and
-focus survive. While open it reads `/sys/class/net/<device>/statistics`
+focus survive. The traffic counters are among the clocks: they move with every
+read and rebuild nothing. While open it reads `/sys/class/net/<device>/statistics`
 once a second for the traffic graph (the last 60 seconds, in filled and out
 as a line). It opens on the tab it was asked for, else on Doctor when the lamp is
 `broken`, else on Now.
@@ -577,8 +578,8 @@ notice, footer, buttons and scrollbars; the board's `style.css` adds only
 Tablet's own widgets (cards, their headings and marks, the traffic graph) in
 those tokens. It does not follow the bar's colors or font. States map by
 meaning: a held tunnel is frost, as its lamp in the bar; on its way
-(connecting, sign-in, an agent asking) is caution; stale, failed, dropped
-and broken are stop; off is idle; a check that passed is go. Layers, lowest
+(connecting, sign-in, an agent asking) is caution; stale and a captive portal
+are burn, orange as in the bar; failed, dropped and broken are stop; off is idle; a check that passed is go. Layers, lowest
 first: the tokens and bar-anchor's base stylesheet, Tablet's `style.css`,
 `theme.font`, `~/.config/bar-anchor/style.css` (every drawer), then
 `~/.config/tablet/style.css`. Edits to either override file apply at once,
@@ -728,7 +729,7 @@ renames on save does.
 | <kbd>Tab</kbd>, <kbd>Shift</kbd>+<kbd>Tab</kbd> | Next and previous tab |
 | <kbd>1</kbd> to <kbd>6</kbd> | Now, Wi-Fi, Map, Checks, Doctor, History |
 | Arrows | Move among the buttons; Enter is then the focused one's, and nobody's once that is gone |
-| <kbd>Esc</kbd> | Close |
+| <kbd>Esc</kbd> | One step back (a password, the hidden network's form, the filter), else close |
 
 These follow the keyboard every drawer of the suite shares (bar-anchor's
 `keys`): Esc steps back, then closes; Tab and the digits switch tabs and
@@ -736,3 +737,4 @@ never move the focus; letters never act with Ctrl, Alt or Super held, and a
 held letter acts once. Nothing is focused when the drawer opens. Every
 button can be clicked, and reached with the arrows. The footer lists the
 keys that do something right now.
+| <kbd>/</kbd> | Focus the filter, on the Wi-Fi tab |
