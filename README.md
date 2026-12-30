@@ -95,7 +95,7 @@ That script is what Tablet replaces.
   and Wi-Fi signal `percentage` fields, and can push frames to Gantry's
   `lamps.sock` with `network.gantry_push` (Gantry and Waybar both read the JSON
   lines of `tablet bar`, so it is off by default). Trouble transitions (`link_down`, `link_degraded`, `portal`,
-  `stale`, `dropped`, waiting agent requests) notify over
+  `stale`, `dropped`, `failed`, waiting agent requests) notify over
   `org.freedesktop.Notifications`, and the ones that need you (a portal, an
   agent's request) have an Open button for the drawer.
 - **It opens from the icon you clicked.** The drawer springs out of the bar

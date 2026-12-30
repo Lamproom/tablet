@@ -735,7 +735,7 @@ separators or marks that turn text around where it comes in.
 | `network.lan_probes` | `[]` | `host:port` targets checked on the active local link |
 | `network.portal_url` | `""` | Optional HTTP 204 endpoint for captive-portal detection |
 | `network.egress_url` | `""` | Optional HTTP/HTTPS endpoint queried only when clicking Reveal |
-| `network.notify` | `true` | Send desktop notifications on link/portal/stale/dropped/ask transitions |
+| `network.notify` | `true` | Send desktop notifications on link/portal/stale/dropped/failed/ask transitions |
 | `network.gantry_push` | `false` | Also push bar frames to Gantry's `lamps.sock`. Gantry runs `tablet bar` like any module, so it has them already |
 | `network.peer[]` | `[]` | `{ name, host, note, optional }`: named LAN peers for `tablet why`, the Map view, and marking optional LAN probes whose offline state is informational instead of a warning |
 

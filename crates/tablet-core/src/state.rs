@@ -1203,22 +1203,17 @@ impl Model {
                     && !gave_up
                     && let Some(e) = history_for(&p.name, t.phase, phase, reason.as_deref(), wall)
                 {
-                    if self.cfg.network.notify && matches!(phase, Phase::Dropped | Phase::Stale) {
-                        let kind = if phase == Phase::Dropped {
-                            "dropped"
-                        } else {
-                            "stale"
-                        };
-                        let key = format!("{kind}:{}", p.name);
+                    if self.cfg.network.notify && phase.trouble() {
+                        let key = format!("{}:{}", phase.as_str(), p.name);
                         if cooled(&self.last_notice, &key, wall) {
                             self.last_notice.insert(key, wall);
                             effects.push(Effect::Notify(NoticeEvent {
                                 summary: format!("{} {}", p.name, phase.label()),
                                 body: e.detail.clone(),
-                                urgency: if phase == Phase::Dropped {
-                                    "critical"
-                                } else {
+                                urgency: if phase == Phase::Stale {
                                     "normal"
+                                } else {
+                                    "critical"
                                 },
                                 opens: false,
                             }));
@@ -3873,6 +3868,19 @@ ovpn = "/home/user/beta.ovpn"
         m.wireguard(r, vec![session("wg:wg0", minor::CONN_CONNECTED, 0.0)], 5.0);
         m.refresh(5.0);
         assert_eq!(phase(&m), Phase::Held);
+    }
+
+    #[test]
+    fn a_failed_profile_notifies() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        m.refresh(0.0);
+        let id = begin(&mut m, 1.0);
+        m.refresh(1.0);
+        m.start_failed("work", id, "New tunnel did not respond".into());
+        let e = m.refresh(2.0);
+        assert_eq!(phase(&m), Phase::Failed);
+        assert_eq!(notified(&e), vec!["work failed"]);
     }
 
     #[test]
