@@ -25,10 +25,18 @@ pub struct NoticeEvent {
     pub opens: bool,
 }
 
-/// How long a network outage or speed downgrade must persist before alerting.
+/// How long a network outage or speed downgrade must persist before alerting,
+/// on the model's clock: a night asleep without a network is not an outage.
 const NOTICE_SETTLE_SECS: f64 = 4.0;
 /// Minimum seconds between repeated notifications of the same kind.
 const NOTICE_COOLDOWN_SECS: f64 = 60.0;
+
+/// A notification of that kind may be sent again. A clock that was set back
+/// since the last one says nothing about how long ago it was.
+fn cooled(last: &BTreeMap<String, f64>, kind: &str, wall: f64) -> bool {
+    last.get(kind)
+        .is_none_or(|&t| !(0.0..NOTICE_COOLDOWN_SECS).contains(&(wall - t)))
+}
 
 /// Something the daemon has to do after a refresh.
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +120,8 @@ struct Track {
     /// A cancelled start may still leave a session behind, until this time
     /// and besides these.
     strays: Option<(f64, Vec<String>)>,
+    /// The last start that was cancelled.
+    cancelled: u64,
     checks: Option<Report>,
     /// Checks in a row in which no probe answered through the tunnel.
     fails: u32,
@@ -174,7 +184,8 @@ pub struct Model {
     network: crate::network::NetworkSnapshot,
     /// Pending history/notice events produced by `set_network`/`set_lan_check`.
     pending_effects: Vec<Effect>,
-    /// Settling timestamps for flap-free link notifications.
+    /// Settling timestamps for flap-free link notifications, on the model's
+    /// clock.
     link_down_since: Option<f64>,
     link_down_notified: bool,
     degraded_since: Option<(String, String, f64)>,
@@ -236,11 +247,7 @@ impl Model {
             return;
         }
         let kind = kind.into();
-        if self
-            .last_notice
-            .get(&kind)
-            .is_some_and(|&t| wall - t < NOTICE_COOLDOWN_SECS)
-        {
+        if !cooled(&self.last_notice, &kind, wall) {
             return;
         }
         self.last_notice.insert(kind, wall);
@@ -281,7 +288,7 @@ impl Model {
             };
             self.history.push(e.clone());
             self.pending_effects.push(Effect::History(e));
-            self.link_down_since = Some(wall);
+            self.link_down_since = Some(wall - self.offset);
             self.link_down_notified = false;
         } else if net.online {
             self.link_down_since = None;
@@ -315,7 +322,7 @@ impl Model {
                 };
                 self.history.push(e.clone());
                 self.pending_effects.push(Effect::History(e));
-                self.degraded_since = Some((name.clone(), detail, wall));
+                self.degraded_since = Some((name.clone(), detail, wall - self.offset));
                 self.degraded_notified = false;
             } else {
                 self.degraded_since = None;
@@ -670,6 +677,11 @@ impl Model {
             .is_some_and(|s| s.id == id)
     }
 
+    /// You cancelled this connect, so what it brings up is to go again.
+    pub fn cancelled(&self, profile: &str, id: u64) -> bool {
+        self.tracks.get(profile).is_some_and(|t| t.cancelled == id)
+    }
+
     /// A connect failed before a session showed up. Ignored for one that
     /// was cancelled, or replaced by a newer one.
     pub fn start_failed(&mut self, profile: &str, id: u64, why: String) {
@@ -709,17 +721,17 @@ impl Model {
         let Some(t) = self.tracks.get_mut(profile) else {
             return false;
         };
-        let cancelled = t.start.take().is_some();
-        if cancelled {
+        let start = t.start.take();
+        let cancelled = start.is_some();
+        if let Some(s) = start {
+            t.cancelled = s.id;
             t.strays = Some((now + STRAYS_FOR, known.clone()));
         }
         t.start_error = None;
-        if known.is_empty() {
+        if known.is_empty() && matches!(t.phase, Phase::Failed | Phase::Dropped) {
             // Nothing to wait for: whatever was red is settled.
-            t.phase = match t.phase {
-                Phase::Failed | Phase::Dropped => Phase::Off,
-                other => other,
-            };
+            t.phase = Phase::Off;
+            t.since = now + self.offset;
         }
         t.stopping = (cancelled || !known.is_empty()).then_some(now);
         cancelled
@@ -764,6 +776,7 @@ impl Model {
         t.before.retain(|b| dead.contains(b));
         t.stopping = (!dead.is_empty()).then_some(now);
         t.phase = Phase::Off;
+        t.since = now + self.offset;
         t.reason = None;
         Some(dead)
     }
@@ -942,15 +955,10 @@ impl Model {
         let wall = now + self.offset;
         if let Some(since) = self.link_down_since
             && !self.link_down_notified
-            && wall - since >= NOTICE_SETTLE_SECS
+            && now - since >= NOTICE_SETTLE_SECS
         {
             self.link_down_notified = true;
-            if self.cfg.network.notify
-                && self
-                    .last_notice
-                    .get("link_down")
-                    .is_none_or(|&t| wall - t >= NOTICE_COOLDOWN_SECS)
-            {
+            if self.cfg.network.notify && cooled(&self.last_notice, "link_down", wall) {
                 self.last_notice.insert("link_down".into(), wall);
                 effects.push(Effect::Notify(NoticeEvent {
                     summary: "Network down".into(),
@@ -962,15 +970,10 @@ impl Model {
         }
         if let Some((_, detail, since)) = self.degraded_since.clone()
             && !self.degraded_notified
-            && wall - since >= NOTICE_SETTLE_SECS
+            && now - since >= NOTICE_SETTLE_SECS
         {
             self.degraded_notified = true;
-            if self.cfg.network.notify
-                && self
-                    .last_notice
-                    .get("link_degraded")
-                    .is_none_or(|&t| wall - t >= NOTICE_COOLDOWN_SECS)
-            {
+            if self.cfg.network.notify && cooled(&self.last_notice, "link_degraded", wall) {
                 self.last_notice.insert("link_degraded".into(), wall);
                 effects.push(Effect::Notify(NoticeEvent {
                     summary: "Link speed degraded".into(),
@@ -1125,11 +1128,7 @@ impl Model {
                             "stale"
                         };
                         let key = format!("{kind}:{}", p.name);
-                        if self
-                            .last_notice
-                            .get(&key)
-                            .is_none_or(|&t| wall - t >= NOTICE_COOLDOWN_SECS)
-                        {
+                        if cooled(&self.last_notice, &key, wall) {
                             self.last_notice.insert(key, wall);
                             effects.push(Effect::Notify(NoticeEvent {
                                 summary: format!("{} {}", p.name, phase.label()),
@@ -3172,6 +3171,55 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         assert!(notices(&m.refresh(40.0)).is_empty());
         m.set_network(net(false), 80.0);
         assert_eq!(notices(&m.refresh(84.0)), vec!["Network down"]);
+    }
+
+    #[test]
+    fn a_night_asleep_is_not_an_outage() {
+        let net = |online: bool| crate::network::NetworkSnapshot {
+            online,
+            default_device: online.then(|| "wlan0".into()),
+            ..Default::default()
+        };
+        let down = |e: &[Effect]| e.iter().any(|x| matches!(x, Effect::Notify(_)));
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.set_clock(1000.0);
+        m.set_network(net(true), 1010.0);
+        m.refresh(10.0);
+        // The Wi-Fi goes as the machine falls asleep, for eight hours.
+        m.set_network(net(false), 1011.0);
+        m.refresh(11.0);
+        m.set_clock(29_800.0);
+        assert!(!down(&m.refresh(12.0)));
+        // Still nothing once it has been awake for a while: that is one.
+        assert!(down(&m.refresh(15.0)));
+    }
+
+    #[test]
+    fn a_clock_set_back_holds_up_no_notice() {
+        let last = BTreeMap::from([("portal".to_string(), 5000.0)]);
+        assert!(!cooled(&last, "portal", 5030.0));
+        assert!(cooled(&last, "portal", 5060.0));
+        assert!(cooled(&last, "portal", 1400.0));
+        assert!(cooled(&last, "stale:work", 5000.0));
+    }
+
+    #[test]
+    fn a_cancelled_connect_is_known_by_its_number() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        let first = begin(&mut m, 1.0);
+        m.refresh(1.0);
+        assert!(!m.cancelled("work", first));
+        assert!(m.stopping("work", 2.0));
+        assert!(m.cancelled("work", first));
+        assert!(!m.starting("work", first));
+        m.refresh(5.0);
+        // One that got its session is under way no more, and not cancelled.
+        let second = begin(&mut m, 6.0);
+        sessions(&mut m, vec![session("/s/1", minor::CONN_CONNECTED, 6.0)], 7.0);
+        m.refresh(7.0);
+        assert!(!m.starting("work", second));
+        assert!(!m.cancelled("work", second));
     }
 
     #[test]

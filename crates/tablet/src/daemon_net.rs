@@ -291,7 +291,10 @@ fn publish(d: &Shared, change: impl FnOnce(&mut NetworkSnapshot)) {
         let after = net_ctx(&net);
         let moved = after != ctx && after.0;
         let wg_moved = wg_link_states(&cfg, &net) != wg;
-        st.m.set_network(net, now());
+        // The machine may have slept since the last refresh.
+        let wall = now();
+        st.m.set_clock(wall - crate::daemon::mono());
+        st.m.set_network(net, wall);
         if !st.m.network().portal_page {
             st.portal_url = None;
         }
