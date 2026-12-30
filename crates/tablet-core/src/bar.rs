@@ -173,6 +173,15 @@ fn ago(secs: f64) -> String {
     }
 }
 
+/// How long, to the minute, for the same reason.
+fn lasted(secs: f64) -> String {
+    if secs < 60.0 {
+        "for less than a minute".into()
+    } else {
+        span(secs)
+    }
+}
+
 /// What each profile is doing, one line each, then openvpn3's health and
 /// the clicks.
 pub fn tooltip(s: &Snapshot) -> String {
@@ -203,7 +212,7 @@ pub fn tooltip(s: &Snapshot) -> String {
         match p.phase {
             Phase::Held => {
                 if let Some(at) = p.connected_at {
-                    l.push_str(&format!(" {}", span(s.now - at)));
+                    l.push_str(&format!(" {}", lasted(s.now - at)));
                 }
                 if let Some(dev) = p
                     .session
@@ -227,10 +236,10 @@ pub fn tooltip(s: &Snapshot) -> String {
                     }
                 }
                 if p.health == Health::Unchecked {
-                    l.push_str(if p.checks.is_some() {
-                        " \u{b7} no probes to prove it works"
-                    } else {
-                        " \u{b7} not checked yet"
+                    l.push_str(match &p.checks {
+                        None => " \u{b7} not checked yet",
+                        Some(c) if c.probes.is_empty() => " \u{b7} no probes to prove it works",
+                        Some(_) => " \u{b7} not proven to go through it",
                     });
                 }
             }
@@ -281,7 +290,8 @@ pub fn tooltip(s: &Snapshot) -> String {
         lines.push("network: no default route".into());
     }
     if let Some(ssid) = &s.network.wifi.active_ssid {
-        let mut w = format!("wi-fi: {ssid}");
+        // Anyone may name a network, line breaks included.
+        let mut w = format!("wi-fi: {}", crate::text::clean(ssid));
         if let Some(b) = &s.network.wifi.active_band
             && !b.is_empty()
         {
@@ -591,5 +601,14 @@ mod tests {
         }];
         assert_eq!(lamp(&s), ("lan-ok", ""));
         assert!(tooltip(&s).contains("lan: 1 optional offline in the last minute"));
+    }
+
+    #[test]
+    fn a_network_cannot_write_lines_of_its_own() {
+        let mut s = snap(Phase::Off);
+        s.network.wifi.active_ssid = Some("cafe\nwork: held 3h".into());
+        set_lamp(&mut s);
+        let t = tooltip(&s);
+        assert!(!t.lines().any(|l| l == "work: held 3h"), "{t}");
     }
 }

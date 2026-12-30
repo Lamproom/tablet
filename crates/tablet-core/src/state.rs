@@ -346,6 +346,9 @@ impl Model {
         for pr in &mut check.probes {
             pr.optional = crate::view::is_optional_probe(&pr.target, &self.cfg.network.peers);
         }
+        if let crate::network::PortalState::Captive { portal_host } = &mut check.portal {
+            *portal_host = crate::text::clip(&crate::text::clean(portal_host), REQUESTER_MAX);
+        }
         if !was_captive
             && now_captive
             && let crate::network::PortalState::Captive { portal_host } = &check.portal
@@ -1167,10 +1170,10 @@ impl Model {
             t.seen |= self.scanned > 0;
             t.reason = reason.clone();
 
-            let busy = if t.checking {
-                Some("checking".to_string())
-            } else if t.stopping.is_some() && session.is_some() {
+            let busy = if t.stopping.is_some() && session.is_some() {
                 Some("disconnecting".to_string())
+            } else if t.checking {
+                Some("checking".to_string())
             } else if t.start.is_some() {
                 Some("connecting".to_string())
             } else {
@@ -3392,5 +3395,59 @@ ovpn = "/home/user/beta.ovpn"
         assert!(m.network().lan.as_ref().unwrap().probes[0].optional);
         assert_eq!(m.snap.lamp, "lan-ok");
         assert_eq!(m.snap.word, "");
+    }
+
+    #[test]
+    fn a_disconnect_shows_while_a_check_runs() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        m.checking("work");
+        m.stopping("work", 1.0);
+        m.refresh(1.0);
+        assert_eq!(m.snap.profiles[0].busy.as_deref(), Some("disconnecting"));
+    }
+
+    #[test]
+    fn a_clock_alone_sends_no_bar_line() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        checked(&mut m, "/s/1", report(true));
+        m.refresh(1.0);
+        let lines: Vec<String> = (1..11)
+            .flat_map(|i| m.refresh(1.0 + 5.0 * i as f64))
+            .filter_map(|e| match e {
+                Effect::Bar(l) => Some(l),
+                _ => None,
+            })
+            .collect();
+        assert!(lines.is_empty(), "{} lines in 50 s", lines.len());
+    }
+
+    #[test]
+    fn what_a_portal_calls_itself_is_one_clean_line() {
+        use crate::network::{LanCheck, parse_http_portal};
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        let found = parse_http_portal(
+            "HTTP/1.1 302 Found\r\nLocation: http://a\x1b[2J\u{202e}b.example/login?t=1\r\n\r\n",
+            "http://probe.example/",
+        );
+        m.set_lan_check(
+            LanCheck {
+                portal: found.state,
+                ..Default::default()
+            },
+            true,
+            1.0,
+        );
+        let said: Vec<String> = m
+            .refresh(1.0)
+            .iter()
+            .filter_map(|x| match x {
+                Effect::History(h) => Some(h.detail.clone()),
+                _ => None,
+            })
+            .collect();
+        let e = serde_json::to_string(&said).unwrap();
+        assert!(!e.contains("u001b") && !e.contains('\u{202e}'), "{e:?}");
     }
 }
