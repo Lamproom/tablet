@@ -1548,29 +1548,53 @@ impl Board {
     /// A button that is not where it was before the last rebuild came to
     /// its place with that rebuild: another was under the pointer until then.
     fn note_places(&self) {
-        fn walk(w: &gtk::Widget, panel: &gtk::Box, out: &mut HashMap<String, (i32, i32)>) {
+        // On screen, not in the panel: next to a bottom bar what is added
+        // below a button moves it, and what is added above does not.
+        fn walk(
+            w: &gtk::Widget,
+            panel: &gtk::Box,
+            origin: (f64, f64),
+            old: &HashMap<String, (i32, i32)>,
+            out: &mut HashMap<String, (i32, i32)>,
+        ) {
             let mut child = w.first_child();
             while let Some(c) = child {
                 let name = c.widget_name();
-                if name.contains(':')
-                    && let Some(at) = c.compute_point(panel, &gtk::graphene::Point::zero())
-                {
-                    out.insert(name.to_string(), (at.x() as i32, at.y() as i32));
+                if name.contains(':') {
+                    if c.width() == 0 {
+                        // Not laid out yet: two rebuilds came in one frame.
+                        if let Some(at) = old.get(name.as_str()) {
+                            out.insert(name.to_string(), *at);
+                        }
+                    } else if let Some(at) = c.compute_point(panel, &gtk::graphene::Point::zero()) {
+                        let (x, y) = (f64::from(at.x()) + origin.0, f64::from(at.y()) + origin.1);
+                        out.insert(name.to_string(), (x.round() as i32, y.round() as i32));
+                    }
                 }
-                walk(&c, panel, out);
+                walk(&c, panel, origin, old, out);
                 child = c.next_sibling();
             }
         }
         let mut now = HashMap::new();
-        walk(self.ask.upcast_ref(), &self.panel, &mut now);
-        walk(self.content.upcast_ref(), &self.panel, &mut now);
-        let old = self.places.replace(now);
+        let rect = self.drawer.stage().rect();
+        let old = self.places.take();
+        for root in [&self.ask, &self.content] {
+            walk(
+                root.upcast_ref(),
+                &self.panel,
+                (rect.x, rect.y),
+                &old,
+                &mut now,
+            );
+        }
+        self.places.replace(now);
         let Some(rebuilt) = self.rebuilt_at.get() else {
             return;
         };
         let mut since = self.since.borrow_mut();
         for (name, at) in self.places.borrow().iter() {
-            if old.get(name).is_some_and(|o| o != at)
+            // Not there at all until then, as when a network is back.
+            if old.get(name) != Some(at)
                 && let Some(s) = since.get_mut(name)
             {
                 *s = (*s).max(rebuilt);

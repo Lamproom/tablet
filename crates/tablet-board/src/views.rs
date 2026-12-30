@@ -621,6 +621,7 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
             if let Some(snap) = bd.current_snap() {
                 // Preserve any half-typed passphrase while filtering if the AP remains visible.
                 bd.stash_wifi_pw_draft();
+                bd.before_rebuild();
                 bar_anchor::widgets::clear(&lb);
                 populate_wifi_list(&bd, &lb, &cb, &snap);
             }
