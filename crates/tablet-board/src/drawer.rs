@@ -427,7 +427,7 @@ pub struct Board {
     /// The stream is back and its first snapshot has not come yet.
     relinked: Cell<bool>,
     /// A rebuild took the focused button away: Enter is nobody's until you
-    /// move again.
+    /// move again, with an arrow or to a tab.
     unfocused: Cell<bool>,
     /// The profile whose reconnect was pressed once and takes a second press.
     again: RefCell<Again>,
@@ -601,6 +601,7 @@ impl Board {
         self.tabs.connect_selected(move |tab| {
             if let Some(d) = w.upgrade() {
                 d.set_tab(tab);
+                d.unfocused.set(false);
             }
         });
         // The shared keyboard: chords and a held letter's repeats never
@@ -1453,6 +1454,10 @@ impl Board {
             };
             if let Some(t) = to {
                 self.set_tab(t);
+                // Straight out of a field, Enter may still be meant for it.
+                if !p.in_entry {
+                    self.unfocused.set(false);
+                }
             }
             return glib::Propagation::Stop;
         }
@@ -1508,7 +1513,10 @@ impl Board {
             }
             gdk::Key::r if live => self.reconnect_key(&s),
             gdk::Key::k if live => self.check(None),
-            gdk::Key::w => self.set_tab(Tab::Wifi),
+            gdk::Key::w => {
+                self.set_tab(Tab::Wifi);
+                self.unfocused.set(false);
+            }
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
