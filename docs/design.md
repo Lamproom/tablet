@@ -117,7 +117,8 @@ the profile's file, the port, the password, when, the server, and
 `starting` until it is connected) to the state directory, and has openvpn
 started with `--config <ovpn> --management
 127.0.0.1 <port> <pwfile> --management-hold --management-query-passwords
---auth-retry none --setenv IV_SSO openurl,webauth,crtext --push-peer-info`.
+--auth-retry none --setenv IV_SSO openurl,webauth,crtext`: only options the
+Windows service takes from somebody who is not an administrator.
 It signs in to the management port, asks for `state on all`, releases the
 hold and follows the session: a `>INFOMSG:WEB_AUTH` page is printed and
 opened with `openvpn3.opener` (`explorer` on Windows and `open` on macOS

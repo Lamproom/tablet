@@ -557,7 +557,8 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// openvpn's options for a session Tablet follows.
+/// openvpn's options for a session Tablet follows. On Windows its service
+/// takes no others from somebody who is not an administrator.
 pub fn openvpn_args(ovpn: &Path, port: u16, pw_file: &Path) -> Vec<String> {
     vec![
         "--config".into(),
@@ -577,7 +578,6 @@ pub fn openvpn_args(ovpn: &Path, port: u16, pw_file: &Path) -> Vec<String> {
         "--setenv".into(),
         "IV_SSO".into(),
         "openurl,webauth,crtext".into(),
-        "--push-peer-info".into(),
     ]
 }
 
@@ -629,5 +629,35 @@ mod tests {
         assert!(a.contains(&"--management-hold".to_string()));
         let r = a.iter().position(|x| x == "--auth-retry").unwrap();
         assert_eq!(a[r + 1], "none");
+    }
+
+    /// `global_white_list` in openvpn's `openvpnserv/validate.c`: with any
+    /// other option the service starts nothing for a standard user.
+    #[test]
+    fn windows_lets_a_standard_user_pass_every_option() {
+        const LET: [&str; 17] = [
+            "auth-retry",
+            "config",
+            "log",
+            "log-append",
+            "management",
+            "management-forget-disconnect",
+            "management-hold",
+            "management-query-passwords",
+            "management-query-proxy",
+            "management-signal",
+            "management-up-down",
+            "mute",
+            "setenv",
+            "service",
+            "verb",
+            "pull-filter",
+            "script-security",
+        ];
+        for a in openvpn_args(Path::new("work.ovpn"), 7505, Path::new("7505.pw")) {
+            if let Some(name) = a.strip_prefix("--") {
+                assert!(LET.contains(&name), "{a}");
+            }
+        }
     }
 }
