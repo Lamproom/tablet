@@ -1192,7 +1192,8 @@ impl Model {
                     grace,
                     silence: silence_limit,
                     start: start_timeout,
-                    manager: self.openvpn3,
+                    manager: self.openvpn3 || p.is_wg(),
+                    wg: p.is_wg(),
                     offline: self.offline,
                 },
             );
@@ -1444,8 +1445,10 @@ struct Limits {
     grace: f64,
     silence: f64,
     start: f64,
-    /// openvpn3's session manager is running.
+    /// openvpn3's session manager is running, or is not what runs it.
     manager: bool,
+    /// The kernel runs it, not openvpn3.
+    wg: bool,
     /// This machine has no way out.
     offline: bool,
 }
@@ -1476,7 +1479,17 @@ fn derive(
                     Some("openvpn3 said it started a session, and there is none".into()),
                 );
             }
-            return (Phase::Starting, Some("starting openvpn3".into()));
+            return (
+                Phase::Starting,
+                Some(
+                    if limits.wg {
+                        "bringing the link up"
+                    } else {
+                        "starting openvpn3"
+                    }
+                    .into(),
+                ),
+            );
         }
         if t.stopping.is_some() {
             return (Phase::Off, None);
@@ -1529,7 +1542,12 @@ fn derive(
                 return (
                     Phase::Stale,
                     Some(format!(
-                        "openvpn3 says connected, but {what} failed twice in a row"
+                        "{} but {what} failed twice in a row",
+                        if limits.wg {
+                            "the link is up,"
+                        } else {
+                            "openvpn3 says connected,"
+                        }
                     )),
                 );
             }
@@ -3808,6 +3826,39 @@ ovpn = "/home/user/beta.ovpn"
         m.wireguard(r, vec![session("wg:wg0", minor::CONN_CONNECTED, 0.0)], 30.0);
         m.refresh(30.0);
         assert_eq!(phase(&m), Phase::Held);
+    }
+
+    #[test]
+    fn a_wireguard_link_that_goes_is_not_openvpn3_s() {
+        let mut m = Model::new(wg_cfg(), None, vec![], vec![]);
+        let scan = |m: &mut Model, links: Vec<Session>, t: f64| {
+            // openvpn3's manager does not run: nobody uses it.
+            let r = m.begin_read();
+            m.scan(r, None, t);
+            m.wireguard(r, links, t);
+            m.refresh(t)
+        };
+        scan(&mut m, vec![], 0.0);
+        begin(&mut m, 1.0);
+        m.refresh(1.0);
+        let why = |m: &Model| {
+            m.snap
+                .profile("work")
+                .unwrap()
+                .reason
+                .clone()
+                .unwrap_or_default()
+        };
+        assert!(!why(&m).contains("openvpn3"), "{}", why(&m));
+        m.its_turn("work", 1);
+        scan(
+            &mut m,
+            vec![session("wg:wg0", minor::CONN_CONNECTED, 0.0)],
+            2.0,
+        );
+        scan(&mut m, vec![], 3.0);
+        assert_eq!(phase(&m), Phase::Dropped);
+        assert!(!why(&m).contains("openvpn3"), "{}", why(&m));
     }
 
     #[test]
