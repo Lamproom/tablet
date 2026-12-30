@@ -271,12 +271,19 @@ pub fn tooltip(s: &Snapshot) -> String {
             lines.push(format!("captive portal: {portal_host}"));
         }
         if !lan.probes.is_empty() {
-            let ok = lan.probes.len() - lan.failed();
-            lines.push(format!(
-                "lan: {ok}/{} probes ok {}",
-                lan.probes.len(),
-                crate::text::ago(s.now - lan.at)
-            ));
+            let ok = lan.ok_count();
+            let opt_off = lan.optional_offline();
+            let active = lan.probes.len() - opt_off;
+            let ago = crate::text::ago(s.now - lan.at);
+            if active == 0 {
+                lines.push(format!("lan: {opt_off} optional offline {ago}"));
+            } else if opt_off > 0 {
+                lines.push(format!(
+                    "lan: {ok}/{active} probes ok ({opt_off} optional offline) {ago}"
+                ));
+            } else {
+                lines.push(format!("lan: {ok}/{active} probes ok {ago}"));
+            }
         }
     }
     if s.profiles.is_empty() && s.others.is_empty() {
@@ -497,5 +504,66 @@ mod tests {
         d.word = w.into();
         assert_eq!(d.lamp, "degraded");
         assert_eq!(aspect(&d), "eth");
+    }
+
+    #[test]
+    fn optional_lan_probes_do_not_degrade_lamp_or_tooltip_counts() {
+        let mut s = snap(Phase::Off);
+        s.network.online = true;
+        s.network.links.push(crate::network::LinkView {
+            name: "eno1".into(),
+            kind: crate::network::LinkKind::Ethernet,
+            carrier: true,
+            ..Default::default()
+        });
+        s.network.default_device = Some("eno1".into());
+        s.network.lan = Some(crate::network::LanCheck {
+            at: 90.0,
+            probes: vec![
+                crate::checks::Probe {
+                    target: "192.0.2.1:53".into(),
+                    ok: true,
+                    ms: 1,
+                    ..Default::default()
+                },
+                crate::checks::Probe {
+                    target: "192.0.2.60:22".into(),
+                    ok: false,
+                    optional: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(lamp(&s), ("lan-ok", ""));
+        assert!(tooltip(&s).contains("lan: 1/1 probes ok (1 optional offline) 10s ago"));
+
+        // When a VPN is held, an offline optional LAN probe still leaves it held.
+        s.profiles[0].phase = Phase::Held;
+        s.profiles[0].health = Health::Good;
+        assert_eq!(lamp(&s), ("held", ""));
+
+        // When the optional probe comes online, it counts in the normal ok total.
+        s.profiles[0].phase = Phase::Off;
+        s.network.lan.as_mut().unwrap().probes[1].ok = true;
+        assert_eq!(lamp(&s), ("lan-ok", ""));
+        assert!(tooltip(&s).contains("lan: 2/2 probes ok 10s ago"));
+
+        // A required probe failure still degrades the lamp, while optional offline is noted.
+        let probes = &mut s.network.lan.as_mut().unwrap().probes;
+        probes[0].ok = false;
+        probes[1].ok = false;
+        assert_eq!(lamp(&s), ("degraded", "lan"));
+        assert!(tooltip(&s).contains("lan: 0/1 probes ok (1 optional offline) 10s ago"));
+
+        // Only optional probes, all offline: calm lamp and clear tooltip text.
+        s.network.lan.as_mut().unwrap().probes = vec![crate::checks::Probe {
+            target: "192.0.2.60:22".into(),
+            ok: false,
+            optional: true,
+            ..Default::default()
+        }];
+        assert_eq!(lamp(&s), ("lan-ok", ""));
+        assert!(tooltip(&s).contains("lan: 1 optional offline 10s ago"));
     }
 }

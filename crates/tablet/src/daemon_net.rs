@@ -252,11 +252,12 @@ pub fn refresh_network(d: &Shared) {
 }
 
 pub fn run_lan_check(d: &Shared) {
-    let (lan_probes, portal_url, timeout, start_ctx) = {
+    let (lan_probes, peers, portal_url, timeout, start_ctx) = {
         let st = d.lock();
         let net = st.m.network();
         (
             st.m.cfg.network.lan_probes.clone(),
+            st.m.cfg.network.peers.clone(),
             st.m.cfg.network.portal_url.clone(),
             Duration::from_secs(st.m.cfg.checks.timeout.max(1)),
             net_ctx(net),
@@ -269,7 +270,14 @@ pub fn run_lan_check(d: &Shared) {
     let default_gw = start_ctx.2.clone();
     let handles: Vec<_> = lan_probes
         .into_iter()
-        .map(|t| std::thread::spawn(move || checks::probe(&t, timeout)))
+        .map(|t| {
+            let opt = tablet_core::view::is_optional_probe(&t, &peers);
+            std::thread::spawn(move || {
+                let mut pr = checks::probe(&t, timeout);
+                pr.optional = opt;
+                pr
+            })
+        })
         .collect();
     let probes: Vec<Probe> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
     let (portal_res, portal_ms) =
@@ -777,7 +785,7 @@ pub fn why_trace(d: &Shared, target: &str) -> TraceReport {
                     "{} ({lookup_host}) points at a zone needing {profiles}, which is not connected.",
                     report.host
                 );
-            } else if peer.is_some() {
+            } else if let Some(p) = peer {
                 let port = checks::parse_target(target).map(|(_, p)| p).unwrap_or(22);
                 let target_str = if lookup_host.contains(':') {
                     format!("[{lookup_host}]:{port}")
@@ -787,22 +795,33 @@ pub fn why_trace(d: &Shared, target: &str) -> TraceReport {
                 let pr = checks::probe(&target_str, Duration::from_secs(2));
                 report.probe_ok = Some(pr.ok);
                 report.probe_ms = pr.ok.then_some(pr.ms);
+                let opt_off = !pr.ok && p.optional;
                 stages.push(TraceStage {
                     stage: "probe".into(),
-                    ok: Some(pr.ok),
+                    ok: if opt_off { None } else { Some(pr.ok) },
                     detail: if pr.ok {
                         format!("{} ms via {}", pr.ms, pr.via.as_deref().unwrap_or("lan"))
                     } else {
                         pr.error.clone().unwrap_or_else(|| "no answer".into())
                     },
                 });
-                report.exit_code = if pr.ok { 0 } else { crate::cli::VPN_DOWN };
+                report.exit_code = if pr.ok || opt_off {
+                    0
+                } else {
+                    crate::cli::VPN_DOWN
+                };
                 report.summary = if pr.ok {
                     format!(
                         "{} ({lookup_host}) answered in {} ms over {}.",
                         report.host,
                         pr.ms,
                         pr.via.as_deref().unwrap_or("lan")
+                    )
+                } else if opt_off {
+                    format!(
+                        "{} ({lookup_host}) is offline (optional peer): {}.",
+                        report.host,
+                        pr.error.as_deref().unwrap_or("unreachable")
                     )
                 } else {
                     format!(

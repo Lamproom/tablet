@@ -218,16 +218,24 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
                     let chip = gtk::Box::new(gtk::Orientation::Horizontal, 4);
                     chip.add_css_class("k-peer-chip");
                     let short = view::probe_display_name(&pr.target, &cfg.network.peers);
-                    let lbl = kit::label(&short, &["k-peer-text"]);
-                    let mark_txt = if pr.ok {
-                        format!("{}ms \u{2713}", pr.ms)
-                    } else {
-                        "\u{2717}".into()
-                    };
-                    let m = kit::label(
-                        &mark_txt,
-                        &["k-peer-text", "num", if pr.ok { "k-go" } else { "k-stop" }],
+                    let opt_off = !pr.ok
+                        && (pr.optional || view::is_optional_probe(&pr.target, &cfg.network.peers));
+                    let lbl = kit::label(
+                        &short,
+                        if opt_off {
+                            &["k-peer-text", "k-idle"]
+                        } else {
+                            &["k-peer-text"]
+                        },
                     );
+                    let (mark_txt, mark_cls) = if pr.ok {
+                        (format!("{}ms \u{2713}", pr.ms), "k-go")
+                    } else if opt_off {
+                        ("off".into(), "k-idle")
+                    } else {
+                        ("\u{2717}".into(), "k-stop")
+                    };
+                    let m = kit::label(&mark_txt, &["k-peer-text", "num", mark_cls]);
                     chip.append(&lbl);
                     chip.append(&m);
                     chip.upcast::<gtk::Widget>()
@@ -1325,6 +1333,9 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
             let matched = view::probe_for_peer(peer, s.network.lan.as_ref());
             let (mark, right, rt_tone) = match matched {
                 Some(pr) if pr.ok => (Mark::Ok, format!("{} ms", pr.ms), Some(Status::Go)),
+                Some(pr) if peer.optional || pr.optional => {
+                    (Mark::Note, "offline".into(), Some(Status::Idle))
+                }
                 Some(_) => (Mark::Fail, "down".into(), Some(Status::Stop)),
                 None => (Mark::Note, "unchecked".into(), None),
             };
@@ -1468,7 +1479,7 @@ pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
                 None,
             ));
         }
-        for pr in lan.probes.iter().filter(|p| !p.ok) {
+        for pr in lan.probes.iter().filter(|p| !p.ok && !p.optional) {
             let name = view::probe_display_name(&pr.target, &cfg.network.peers);
             let (right, detail) = split_error(pr.error.as_deref(), "failed", "no answer");
             rows.push((
@@ -1558,6 +1569,7 @@ pub fn checks_trouble_card(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
 pub fn checks_probe_matrix(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
     let mut total = 0usize;
     let mut ok_count = 0usize;
+    let mut opt_offline = 0usize;
     let mut sections: Vec<(&str, Vec<CheckRowItem>)> = vec![];
 
     let mut vpn_rows = vec![];
@@ -1604,28 +1616,36 @@ pub fn checks_probe_matrix(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
     if let Some(lan) = &s.network.lan {
         let mut lan_rows = vec![];
         for pr in &lan.probes {
-            total += 1;
-            if pr.ok {
-                ok_count += 1;
-            }
             let name = view::probe_display_name(&pr.target, &cfg.network.peers);
             let label = if name != view::probe_host(&pr.target) {
                 format!("{name} ({})", view::probe_host(&pr.target))
             } else {
                 pr.target.clone()
             };
-            let (right, detail) = if pr.ok {
-                (format!("{} ms", pr.ms), None)
+            if pr.ok {
+                total += 1;
+                ok_count += 1;
+                lan_rows.push((
+                    Mark::Ok,
+                    label,
+                    format!("{} ms", pr.ms),
+                    Some(Status::Go),
+                    None,
+                ));
+            } else if pr.optional {
+                opt_offline += 1;
+                lan_rows.push((
+                    Mark::Note,
+                    label,
+                    "offline".into(),
+                    Some(Status::Idle),
+                    None,
+                ));
             } else {
-                split_error(pr.error.as_deref(), "failed", "no answer")
-            };
-            lan_rows.push((
-                if pr.ok { Mark::Ok } else { Mark::Fail },
-                label,
-                right,
-                Some(if pr.ok { Status::Go } else { Status::Stop }),
-                detail,
-            ));
+                total += 1;
+                let (right, detail) = split_error(pr.error.as_deref(), "failed", "no answer");
+                lan_rows.push((Mark::Fail, label, right, Some(Status::Stop), detail));
+            }
         }
         if !lan_rows.is_empty() {
             sections.push(("LAN & HOMELAB", lan_rows));
@@ -1682,13 +1702,20 @@ pub fn checks_probe_matrix(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
         }
     }
 
-    if total == 0 {
+    if total == 0 && opt_offline == 0 {
         return None;
     }
-    let all_ok = ok_count == total;
-    let btone = if all_ok { Status::Go } else { Status::Caution };
+    let (btone, badge_txt) = if total == 0 {
+        (Status::Idle, format!("{opt_offline} OFFLINE"))
+    } else {
+        let all_ok = ok_count == total;
+        (
+            if all_ok { Status::Go } else { Status::Caution },
+            format!("{ok_count}/{total} OK"),
+        )
+    };
     let c = kit::card(Some(btone), Emphasis::Quiet);
-    let badge = kit::badge(&format!("{ok_count}/{total} OK"), Some(btone));
+    let badge = kit::badge(&badge_txt, Some(btone));
     c.append(&kit::heading(
         "PROBE MATRIX",
         Some(badge.upcast_ref()),

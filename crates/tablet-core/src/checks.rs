@@ -79,6 +79,9 @@ pub struct Probe {
     pub via: Option<String>,
     /// It failed at looking its name up, so nothing was sent to the host.
     pub lookup: bool,
+    /// Optional peer/device: being unreachable is informational, not a failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 impl Probe {

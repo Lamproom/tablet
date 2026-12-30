@@ -274,7 +274,15 @@ pub struct LanCheck {
 
 impl LanCheck {
     pub fn failed(&self) -> usize {
-        self.probes.iter().filter(|p| !p.ok).count()
+        self.probes.iter().filter(|p| !p.ok && !p.optional).count()
+    }
+
+    pub fn optional_offline(&self) -> usize {
+        self.probes.iter().filter(|p| !p.ok && p.optional).count()
+    }
+
+    pub fn ok_count(&self) -> usize {
+        self.probes.iter().filter(|p| p.ok).count()
     }
 }
 

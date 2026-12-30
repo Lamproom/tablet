@@ -302,9 +302,17 @@ impl Model {
     }
 
     /// Stores the latest LAN/portal check outcome and alerts on portal transitions.
-    pub fn set_lan_check(&mut self, check: crate::network::LanCheck, portal_page: bool, wall: f64) {
+    pub fn set_lan_check(
+        &mut self,
+        mut check: crate::network::LanCheck,
+        portal_page: bool,
+        wall: f64,
+    ) {
         let was_captive = self.network.is_captive();
         let now_captive = check.portal.is_captive();
+        for pr in &mut check.probes {
+            pr.optional = crate::view::is_optional_probe(&pr.target, &self.cfg.network.peers);
+        }
         if !was_captive
             && now_captive
             && let crate::network::PortalState::Captive { portal_host } = &check.portal
@@ -397,6 +405,11 @@ impl Model {
         }
         self.cfg = cfg;
         self.cfg_error = None;
+        if let Some(lan) = &mut self.network.lan {
+            for pr in &mut lan.probes {
+                pr.optional = crate::view::is_optional_probe(&pr.target, &self.cfg.network.peers);
+            }
+        }
         for s in self.sessions.values_mut() {
             s.profile = claims.get(&s.config_name).cloned().flatten();
         }
@@ -3064,5 +3077,56 @@ ovpn = "/home/user/beta.ovpn"
         m.refresh(150.0);
         assert_eq!(phase(&m), Phase::Held);
         assert_eq!(m.snap.profile("work").unwrap().silent_for, None);
+    }
+
+    #[test]
+    fn set_lan_check_and_reload_sync_optional_peer_flag() {
+        let mut c = cfg();
+        c.network.peers.push(crate::config::LanPeer {
+            name: "handheld".into(),
+            host: "192.0.2.60".into(),
+            note: "sleeps".into(),
+            optional: false,
+        });
+        let mut m = Model::new(c.clone(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        m.set_network(
+            crate::network::NetworkSnapshot {
+                online: true,
+                default_device: Some("eno1".into()),
+                links: vec![crate::network::LinkView {
+                    name: "eno1".into(),
+                    kind: crate::network::LinkKind::Ethernet,
+                    carrier: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            10.0,
+        );
+        m.set_lan_check(
+            crate::network::LanCheck {
+                at: 10.0,
+                probes: vec![crate::checks::Probe {
+                    target: "192.0.2.60:22".into(),
+                    ok: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            false,
+            10.0,
+        );
+        m.refresh(10.0);
+        assert!(!m.network().lan.as_ref().unwrap().probes[0].optional);
+        assert_eq!(m.snap.lamp, "degraded");
+        assert_eq!(m.snap.word, "lan");
+
+        c.network.peers[0].optional = true;
+        assert!(m.reload(c, &BTreeMap::new()));
+        m.refresh(11.0);
+        assert!(m.network().lan.as_ref().unwrap().probes[0].optional);
+        assert_eq!(m.snap.lamp, "lan-ok");
+        assert_eq!(m.snap.word, "");
     }
 }

@@ -124,6 +124,11 @@ pub fn probe_display_name(target: &str, peers: &[LanPeer]) -> String {
     probe_host(target)
 }
 
+/// Whether a LAN probe target matches an optional peer in config.
+pub fn is_optional_probe(target: &str, peers: &[LanPeer]) -> bool {
+    peer_for_probe(target, peers).is_some_and(|p| p.optional)
+}
+
 /// Finds the live LAN probe matching a configured peer by either its host or name.
 pub fn probe_for_peer<'a>(peer: &LanPeer, lan: Option<&'a LanCheck>) -> Option<&'a Probe> {
     let lan = lan?;
@@ -802,11 +807,13 @@ mod tests {
                 name: "nas".into(),
                 host: "192.0.2.51".into(),
                 note: "storage".into(),
+                optional: false,
             },
             LanPeer {
                 name: "v6box".into(),
                 host: "fd00::1".into(),
                 note: "ipv6".into(),
+                optional: false,
             },
         ];
         assert_eq!(probe_display_name("192.0.2.51:443", &peers), "nas");
@@ -892,5 +899,80 @@ mod tests {
         assert!(!checks.iter().any(|(k, _)| *k == "Enter"));
         assert!(checks.contains(&("r", "reconnect")));
         assert!(checks.contains(&("w", "wi-fi")));
+    }
+
+    #[test]
+    fn optional_peers_are_matched_and_do_not_warn_when_offline() {
+        let peers = vec![
+            LanPeer {
+                name: "nas".into(),
+                host: "192.0.2.51".into(),
+                note: "storage".into(),
+                optional: false,
+            },
+            LanPeer {
+                name: "handheld".into(),
+                host: "192.0.2.60".into(),
+                note: "sleeps".into(),
+                optional: true,
+            },
+            LanPeer {
+                name: "v6laptop".into(),
+                host: "fd00::60".into(),
+                note: "portable".into(),
+                optional: true,
+            },
+        ];
+        assert!(!is_optional_probe("192.0.2.51:22", &peers));
+        assert!(is_optional_probe("192.0.2.60:22", &peers));
+        assert!(is_optional_probe("handheld:22", &peers));
+        assert!(is_optional_probe("[fd00::60]:22", &peers));
+        assert!(!is_optional_probe("192.0.2.99:22", &peers));
+
+        let eth = LinkView {
+            name: "eth0".into(),
+            carrier: true,
+            default_route: true,
+            ..Default::default()
+        };
+        let wifi = WifiState {
+            powered: true,
+            active_ssid: Some("Home".into()),
+            ..Default::default()
+        };
+        let mut lan = LanCheck {
+            probes: vec![
+                Probe {
+                    target: "192.0.2.51:22".into(),
+                    ok: true,
+                    ms: 1,
+                    ..Default::default()
+                },
+                Probe {
+                    target: "192.0.2.60:22".into(),
+                    ok: false,
+                    optional: true,
+                    ..Default::default()
+                },
+            ],
+            portal: PortalState::Clear,
+            dns_ok: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(ethernet_tone(&eth, Some(&lan), true), CardTone::Go);
+        assert_eq!(wifi_tone(&wifi, Some(&lan), true), CardTone::Go);
+        assert_eq!(wifi_status_label(&wifi, Some(&lan), true), "CONNECTED");
+
+        let mut s = snap(vec![profile("work", Phase::Off)]);
+        s.network.lan = Some(lan.clone());
+        assert_eq!(checks_failed_count(&s), 0);
+
+        // A required failure still triggers Caution, DEGRADED, and increments failure count.
+        lan.probes[0].ok = false;
+        assert_eq!(ethernet_tone(&eth, Some(&lan), true), CardTone::Caution);
+        assert_eq!(wifi_tone(&wifi, Some(&lan), true), CardTone::Caution);
+        assert_eq!(wifi_status_label(&wifi, Some(&lan), true), "DEGRADED");
+        s.network.lan = Some(lan);
+        assert_eq!(checks_failed_count(&s), 1);
     }
 }

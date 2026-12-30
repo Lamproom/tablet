@@ -398,7 +398,7 @@ The lamp, most urgent first:
 | `stale` | A profile is stale | `icon_off stale` |
 | `connecting` | A profile is starting or reconnecting | `icon_off …` |
 | `degraded` | A held profile's checks find fault with it | `icon_on` and `probes`, `route`, `dns` or `offline` |
-| `degraded` | A LAN probe failed | `icon_off lan` |
+| `degraded` | A required LAN probe failed | `icon_off lan` |
 | `offline` | Nobody could read openvpn3's sessions yet (connecting is refused meanwhile) | `icon_off` |
 | `degraded` | The config cannot be used | `config` |
 | `held` | A held profile's health is good | `icon_on` |
@@ -656,7 +656,7 @@ separators or marks that turn text around where it comes in.
 | `network.egress_url` | `""` | Optional HTTP/HTTPS endpoint queried only when clicking Reveal |
 | `network.notify` | `true` | Send desktop notifications on link/portal/stale/dropped/ask transitions |
 | `network.gantry_push` | `true` | Push bar frames directly to Gantry's `lamps.sock` when present |
-| `network.peer[]` | `[]` | `{ name, host, note }`: named LAN peers for `tablet why` and the Map view |
+| `network.peer[]` | `[]` | `{ name, host, note, optional }`: named LAN peers for `tablet why`, the Map view, and marking optional LAN probes whose offline state is informational instead of a warning |
 
 Unknown keys, duplicate or empty profile names, two profiles with one
 `.ovpn`, more than one default, probes that are not `host:port`, zones that

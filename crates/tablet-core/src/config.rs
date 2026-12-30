@@ -60,6 +60,9 @@ pub struct LanPeer {
     pub name: String,
     pub host: String,
     pub note: String,
+    /// When true, being unreachable is informational and does not degrade the
+    /// lamp or count as a LAN failure.
+    pub optional: bool,
 }
 
 /// One VPN you connect to: an `.ovpn` file and what should work once it is
@@ -587,6 +590,7 @@ mod tests {
             "probes",
             "host",
             "note",
+            "optional",
             "backend",
             "lan_probes",
             "portal_url",
@@ -718,5 +722,25 @@ default = true
             Config::parse("[[profile]]\nname = \"a\"\novpn = \"x\"\nprobes = [\"host:http\"]\n")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn peer_optional_defaults_false_and_parses_true() {
+        let c = Config::parse(
+            r#"
+[[network.peer]]
+name = "nas"
+host = "192.0.2.50"
+
+[[network.peer]]
+name = "handheld"
+host = "192.0.2.60"
+optional = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.network.peers.len(), 2);
+        assert!(!c.network.peers[0].optional);
+        assert!(c.network.peers[1].optional);
     }
 }

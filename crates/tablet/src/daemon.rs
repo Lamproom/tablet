@@ -2058,6 +2058,8 @@ fn reload_config(d: &Shared) {
         })
         .collect();
     let mut st = d.lock();
+    let lan_changed = st.m.cfg.network.lan_probes != cfg.network.lan_probes
+        || st.m.cfg.network.portal_url != cfg.network.portal_url;
     if !st.m.reload(cfg, &claims) {
         return;
     }
@@ -2076,6 +2078,9 @@ fn reload_config(d: &Shared) {
     }
     d.cv.notify_all();
     drop(st);
+    if lan_changed {
+        d.net.trigger_lan_check();
+    }
     d.mark(|q| q.all = true);
 }
 

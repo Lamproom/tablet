@@ -289,6 +289,7 @@ gantry_push = true
 name = "nas"
 host = "192.0.2.50"
 note = "file server"
+# optional = false  # true for devices that sleep or come and go
 ```
 
 A session is matched to a profile by the file it was started from, so one

@@ -71,3 +71,4 @@ gantry_push = true       # push frames directly to Gantry's lamps.sock when pres
 # name = "nas"
 # host = "192.0.2.50"
 # note = "file server"
+# optional = false       # true for devices that sleep or come and go
