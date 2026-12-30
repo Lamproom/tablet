@@ -35,10 +35,10 @@ impl BarLayout {
     }
 }
 
-/// `config.jsonc`, then `config`, as waybar looks for them.
+/// `config`, then `config.jsonc`, as waybar looks for them.
 pub fn config_path() -> Option<PathBuf> {
     let dir = crate::paths::waybar_dir();
-    ["config.jsonc", "config"]
+    ["config", "config.jsonc"]
         .iter()
         .map(|n| dir.join(n))
         .find(|p| p.exists())
