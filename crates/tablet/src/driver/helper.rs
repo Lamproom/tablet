@@ -152,6 +152,7 @@ const ALLOWED: &[&str] = &[
     "ignore-unknown-option",
     "link-mtu",
     "mark",
+    "max-routes",
     "mlock",
     "mssfix",
     "mtu-disc",
@@ -160,10 +161,12 @@ const ALLOWED: &[&str] = &[
     "opt-verify",
     "passtos",
     "rcvbuf",
+    "remap-usr1",
     "shaper",
     "sndbuf",
     "socket-flags",
     "tcp-nodelay",
+    "tun-ipv6",
     "tun-mtu",
     "tun-mtu-extra",
     "tun-mtu-max",
@@ -530,7 +533,8 @@ mod tests {
             setenv opt tls-version-min 1.2\r\nhttp-proxy proxy.example.com 3128 auto\r\n\
             <connection>\r\nremote vpn.example.com 443 tcp\r\n</connection>\r\n\
             <ca>\r\n-----BEGIN CERTIFICATE-----\r\nup /evil\r\n</ca>\r\n\
-            key-direction 1\r\n<tls-auth>\r\n0a1b\r\n</tls-auth>\r\n";
+            key-direction 1\r\n<tls-auth>\r\n0a1b\r\n</tls-auth>\r\n\
+            tun-ipv6\r\nmax-routes 200\r\nremap-usr1 SIGTERM\r\n";
         check_profile(p).unwrap();
     }
 
