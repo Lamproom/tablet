@@ -63,7 +63,8 @@ pub fn lamp(s: &Snapshot) -> (&'static str, &'static str) {
     } else if s.network.online {
         match s.network.default_link().map(|l| l.kind) {
             Some(crate::network::LinkKind::Wifi) => ("wifi-ok", ""),
-            Some(crate::network::LinkKind::Ethernet) => ("lan-ok", ""),
+            // Also the bridge or the bond a cable is part of.
+            Some(k) if !k.is_tunnel() => ("lan-ok", ""),
             _ => ("off", ""),
         }
     } else {
@@ -90,7 +91,7 @@ pub fn aspect(s: &Snapshot) -> &'static str {
     } else if s.lamp == "degraded" && s.network.online {
         match default_kind {
             Some(crate::network::LinkKind::Wifi) => "wifi",
-            Some(crate::network::LinkKind::Ethernet) => "eth",
+            Some(k) if !k.is_tunnel() => "eth",
             _ => "off",
         }
     } else {

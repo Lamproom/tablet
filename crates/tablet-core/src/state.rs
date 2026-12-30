@@ -329,7 +329,7 @@ impl Model {
                 self.degraded_notified = false;
             }
         }
-        let offline = !net.online && net.seen_online;
+        let offline = net.offline();
         self.network = net;
         self.set_offline(offline);
     }

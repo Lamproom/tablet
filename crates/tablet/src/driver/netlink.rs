@@ -246,12 +246,23 @@ impl NetlinkSampler {
         }
 
         let mut routes: Vec<RouteEntry> = vec![];
+        let mut ways_out: Vec<(bool, usize)> = vec![];
+        // The link itself, of whatever kind: `kind` below needs sysfs, and
+        // what is behind a tunnel is known without.
+        let tunnel_like: std::collections::HashSet<&str> = nl_links
+            .iter()
+            .filter(|l| classify_link(&l.name, l.arphrd, l.info_kind.as_deref(), false).is_tunnel())
+            .map(|l| l.name.as_str())
+            .collect();
         for r in nl_routes {
             let Some(oif) = r.oif else { continue };
             let device = names_by_idx
                 .get(&oif)
                 .cloned()
                 .unwrap_or_else(|| format!("if{oif}"));
+            if r.dst_len == 0 && !r.dead && device != "lo" && !tunnels.contains(&device.as_str()) {
+                ways_out.push((tunnel_like.contains(device.as_str()), routes.len()));
+            }
             routes.push(RouteEntry {
                 dst: format_route_dst(&r),
                 gateway: r.gateway.map(|g| g.to_string()),
@@ -263,11 +274,14 @@ impl NetlinkSampler {
             });
         }
 
-        // Best default route excluding loopback and known tunnel devices.
-        let best_default = routes
+        // The best default route that is not a tunnel's of ours. Another
+        // tunnel's counts only when there is no other: it may be ours and not
+        // known yet, or a modem's `ppp0`.
+        let best_default = ways_out
             .iter()
-            .filter(|r| r.is_default() && r.device != "lo" && !tunnels.contains(&r.device.as_str()))
-            .min_by_key(|r| (r.is_v6, r.metric));
+            .map(|&(tunnel, i)| (tunnel, &routes[i]))
+            .min_by_key(|(tunnel, r)| (*tunnel, r.is_v6, r.metric))
+            .map(|(_, r)| r);
         let default_device = best_default.map(|r| r.device.clone());
         let default_gateway = best_default.and_then(|r| r.gateway.clone());
         let online = default_device.is_some();
@@ -282,6 +296,9 @@ impl NetlinkSampler {
             if l.name == "lo" {
                 continue;
             }
+            // Netlink said most of it. sysfs is read for what it did not, and
+            // only of hardware: each file is a few system calls, and a host
+            // full of containers has hundreds of links that are none.
             let base = Path::new("/sys/class/net").join(&l.name);
             let hardware = l.info_kind.is_none();
             let is_wireless =
@@ -381,17 +398,14 @@ pub fn spawn_watcher(on_change: Arc<dyn Fn() + Send + Sync>) {
                 | RTMGRP_IPV6_IFADDR
                 | RTMGRP_IPV4_ROUTE
                 | RTMGRP_IPV6_ROUTE;
-            let mut reopened = false;
             loop {
                 let Ok(fd) = open_netlink(groups) else {
                     std::thread::sleep(Duration::from_secs(5));
                     continue;
                 };
-                // Run catch-up after binding the new socket so burst changes during reopen are seen.
-                if reopened {
-                    on_change();
-                }
-                reopened = true;
+                // What changed before the socket was there, since the first
+                // snapshot too, came to nobody.
+                on_change();
                 let mut buf = vec![0u8; 32 * 1024];
                 let mut dirty_at: Option<Instant> = None;
                 let mut first_dirty_at: Option<Instant> = None;
@@ -566,12 +580,12 @@ fn ethtool_glinksettings(fd: &OwnedFd, iface: &str) -> Option<u32> {
     if 3 * nwords > req.link_mode_masks.len() {
         return None;
     }
-    // Intersect local supported modes with link-partner advertised modes so a
-    // 2.5G NIC on a 1G switch is not flagged as degraded.
+    // What both ends advertise: a 2.5G NIC on a 1G switch, or one told to
+    // stay at 1G, is not slow.
     let mut common = [0u32; 4];
     let mut any = false;
     for (i, slot) in common[..nwords].iter_mut().enumerate() {
-        let m = req.link_mode_masks[i] & req.link_mode_masks[2 * nwords + i];
+        let m = req.link_mode_masks[nwords + i] & req.link_mode_masks[2 * nwords + i];
         *slot = m;
         any |= m != 0;
     }
@@ -614,7 +628,7 @@ fn ethtool_gset(fd: &OwnedFd, iface: &str) -> Option<u32> {
     if rc < 0 {
         return None;
     }
-    let common = req.supported & req.lp_advertising;
+    let common = req.advertising & req.lp_advertising;
     if common == 0 {
         return None;
     }

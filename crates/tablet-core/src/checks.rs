@@ -256,12 +256,13 @@ pub fn offline(tunnels: &[&str]) -> bool {
 /// A default route in `/proc/net/route` or `/proc/net/ipv6_route` that is
 /// not one of the `tunnels`' own.
 pub fn has_default(v4: &str, v6: &str, tunnels: &[&str]) -> bool {
+    // An unreachable or blackhole route (a kill switch) has no interface.
     let four = v4.lines().skip(1).any(|l| {
         let f: Vec<&str> = l.split_whitespace().collect();
         // Destination 0.0.0.0 with mask 0.0.0.0, or 0.0.0.0/1.
         f.get(1) == Some(&"00000000")
             && matches!(f.get(7), Some(&"00000000") | Some(&"00000080"))
-            && f.first().is_some_and(|i| !tunnels.contains(i))
+            && f.first().is_some_and(|i| *i != "*" && !tunnels.contains(i))
     });
     // The loopback's own ::/0 is the kernel's "unreachable" entry.
     let six = v6.lines().any(|l| {
@@ -704,6 +705,15 @@ impl Silence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ip route add unreachable default metric 4000`, as `/proc/net/route`
+    /// has it: a kill switch.
+    #[test]
+    fn an_unreachable_default_is_no_way_out() {
+        let v4 = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+                  *\t00000000\t00000000\t0201\t0\t0\t4000\t00000000\t0\t0\t0\n";
+        assert!(!has_default(v4, "", &["tun0"]));
+    }
 
     #[test]
     fn targets() {

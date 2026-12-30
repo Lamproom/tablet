@@ -466,7 +466,7 @@ The lamp, most urgent first:
 | `unchecked` | A profile is held with nothing to prove it works (yet), or a session without a profile is connected | `icon_on` |
 | `degraded` | An Ethernet link negotiated below shared advertised max speed | `icon_off link` |
 | `wifi-ok` | Wi-Fi online with no VPN held | `icon_off` |
-| `lan-ok` | Ethernet online with no VPN held | `icon_off` |
+| `lan-ok` | Online over a cable (also through a bridge or a bond) with no VPN held | `icon_off` |
 | `off` | Otherwise | `icon_off` |
 
 With `bar.words = false` only the glyph shows. The class is the lamp, then

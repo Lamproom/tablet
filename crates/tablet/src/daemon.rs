@@ -689,17 +689,36 @@ fn watcher(d: Shared) {
     }
 }
 
-/// This machine has no way out besides its tunnels.
-fn offline(d: &Shared) -> bool {
-    let tunnels: Vec<String> = d
-        .lock()
-        .m
-        .snap
+/// The interfaces of our own tunnels. A WireGuard profile's has its name
+/// before it is up.
+pub(crate) fn tunnels(st: &State) -> Vec<String> {
+    st.m.snap
         .profiles
         .iter()
         .filter_map(|p| p.session.as_ref().map(|s| s.device.clone()))
         .filter(|dev| !dev.is_empty())
-        .collect();
+        .chain(
+            st.m.cfg
+                .profiles
+                .iter()
+                .filter(|p| p.is_wg())
+                .map(|p| p.wg_device()),
+        )
+        .collect()
+}
+
+/// This machine has no way out besides its tunnels. Netlink says so where
+/// there is one: its answer has more to it than `/proc/net/route`, and two
+/// that differ would take turns.
+fn offline(d: &Shared) -> bool {
+    let tunnels = {
+        let st = d.lock();
+        let net = st.m.network();
+        if !net.backend.is_empty() {
+            return net.offline();
+        }
+        tunnels(&st)
+    };
     let tunnels: Vec<&str> = tunnels.iter().map(String::as_str).collect();
     checks::offline(&tunnels)
 }

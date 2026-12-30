@@ -307,6 +307,12 @@ pub struct NetworkSnapshot {
 }
 
 impl NetworkSnapshot {
+    /// This machine has no way out besides its tunnels. Not said before
+    /// anybody looked.
+    pub fn offline(&self) -> bool {
+        !self.online && (self.seen_online || !self.backend.is_empty())
+    }
+
     pub fn default_link(&self) -> Option<&LinkView> {
         let name = self.default_device.as_deref()?;
         self.links.iter().find(|l| l.name == name)
@@ -599,6 +605,10 @@ const AF_INET6: u8 = 10;
 
 const RT_TABLE_MAIN: u32 = 254;
 
+/// `RTNH_F_DEAD` and `RTNH_F_LINKDOWN`: the next hop's link is gone, or has
+/// no carrier.
+const NO_LINK: u32 = 1 | 16;
+
 fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
@@ -843,6 +853,9 @@ pub struct NlRoute {
     pub gateway: Option<IpAddr>,
     pub oif: Option<i32>,
     pub metric: u32,
+    /// Its link is gone or has no carrier: the kernel keeps the route, and
+    /// nothing gets out by it.
+    pub dead: bool,
 }
 
 /// Decode `RTM_NEWROUTE` messages from the main table (table 254 or 0).
@@ -874,12 +887,14 @@ fn parse_nl_routes_inner(buf: &[u8], main_only: bool) -> Vec<NlRoute> {
         if rtype != 1 {
             continue;
         }
+        let dead = |flags: u32| flags & NO_LINK != 0;
+        let route_dead = dead(read_u32(payload, 8).unwrap_or(0));
         let mut table = table_byte as u32;
         let mut dst = None;
         let mut gateway = None;
         let mut oif = None;
         let mut metric = 0u32;
-        let mut multipath: Vec<(i32, Option<IpAddr>)> = vec![];
+        let mut multipath: Vec<(i32, Option<IpAddr>, bool)> = vec![];
         for (attr, val) in iter_rtattr(&payload[12..]) {
             match attr {
                 RTA_DST => dst = ip_from_slice(family, val),
@@ -908,7 +923,7 @@ fn parse_nl_routes_inner(buf: &[u8], main_only: bool) -> Vec<NlRoute> {
                                 nh_gw = ip_from_slice(family, sval);
                             }
                         }
-                        multipath.push((nh_if, nh_gw));
+                        multipath.push((nh_if, nh_gw, dead(val[moff + 2] as u32)));
                         let step = align4(nh_len);
                         if step == 0 {
                             break;
@@ -926,7 +941,7 @@ fn parse_nl_routes_inner(buf: &[u8], main_only: bool) -> Vec<NlRoute> {
         }
         if !main_only || table == RT_TABLE_MAIN || table == 0 {
             if oif.is_none() && !multipath.is_empty() {
-                for (nh_if, nh_gw) in multipath {
+                for (nh_if, nh_gw, nh_dead) in multipath {
                     out.push(NlRoute {
                         family,
                         dst_len,
@@ -936,6 +951,7 @@ fn parse_nl_routes_inner(buf: &[u8], main_only: bool) -> Vec<NlRoute> {
                         gateway: nh_gw.or(gateway),
                         oif: Some(nh_if),
                         metric,
+                        dead: route_dead || nh_dead,
                     });
                 }
             } else {
@@ -948,6 +964,7 @@ fn parse_nl_routes_inner(buf: &[u8], main_only: bool) -> Vec<NlRoute> {
                     gateway,
                     oif,
                     metric,
+                    dead: route_dead,
                 });
             }
         }
@@ -1144,6 +1161,7 @@ mod tests {
 
         let cap = parse_http_portal(
             "HTTP/1.1 302 Found\r\nLocation: https://portal.wifi.example/login?tok=secret\r\n\r\n",
+            "http://probe.example.com/204",
         );
         assert_eq!(
             cap.state,

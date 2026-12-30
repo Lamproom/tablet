@@ -314,15 +314,7 @@ fn publish(d: &Shared, change: impl FnOnce(&mut NetworkSnapshot)) {
 #[cfg(target_os = "linux")]
 fn refresh_kernel(d: &Shared) {
     let _guard = d.net.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let tunnels: Vec<String> = d
-        .lock()
-        .m
-        .snap
-        .profiles
-        .iter()
-        .filter_map(|p| p.session.as_ref().map(|s| s.device.clone()))
-        .filter(|dev| !dev.is_empty())
-        .collect();
+    let tunnels = crate::daemon::tunnels(&d.lock());
     let tunnels: Vec<&str> = tunnels.iter().map(String::as_str).collect();
     let raw = match d.net.sampler.snapshot(&tunnels) {
         Ok(raw) => raw,
