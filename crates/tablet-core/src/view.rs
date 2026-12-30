@@ -438,6 +438,7 @@ pub fn hints_for_tab(s: &Snapshot, tab: &str) -> Vec<(&'static str, &'static str
     }
     if tab == "wifi" {
         keys.push(("arrows", "move"));
+        keys.push(("/", "filter"));
     }
     if matches!(tab, "now" | "checks" | "map")
         && (s.profiles.iter().any(|p| p.phase.up()) || s.network.online)

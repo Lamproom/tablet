@@ -318,10 +318,12 @@ impl NetworkSnapshot {
             .find(|l| l.kind == LinkKind::Ethernet && l.carrier && l.degraded_speed)
     }
 
+    /// A required LAN probe failed, or the portal check got an answer that
+    /// is neither "all clear" nor a sign-in page.
     pub fn has_lan_failure(&self) -> bool {
         self.lan
             .as_ref()
-            .is_some_and(|l| !l.probes.is_empty() && l.failed() > 0)
+            .is_some_and(|l| l.failed() > 0 || l.portal == PortalState::Suspected)
     }
 
     pub fn is_captive(&self) -> bool {

@@ -59,7 +59,7 @@ That script is what Tablet replaces.
   the server stopped answering long ago. A profile names a few hosts that
   must answer through the tunnel (**probes**); when every probe fails twice
   in a row while this machine has a network, or the server sends nothing for
-  90 seconds after something went out, the tunnel is **stale**: orange lamp,
+  90 seconds after something went out (time without a network does not count), the tunnel is **stale**: orange lamp,
   the reason in the drawer, Reconnect one button away. Checks run a few
   seconds after connecting, every two minutes, right after a resume from
   suspend, and whenever you press the middle button.
@@ -92,9 +92,9 @@ That script is what Tablet replaces.
   config path) instead of `ovpn` to get the same probes, DNS checks, `why`, and
   `need` workflow.
 - **Gantry native instrument and notifications.** Tablet emits carrier `aspect`
-  and Wi-Fi signal `percentage` fields and pushes frames directly to Gantry's
-  `lamps.sock` when present (still streaming JSON lines to Waybar via
-  `tablet bar`). Trouble transitions (`link_down`, `link_degraded`, `portal`,
+  and Wi-Fi signal `percentage` fields, and can push frames to Gantry's
+  `lamps.sock` with `network.gantry_push` (Gantry and Waybar both read the JSON
+  lines of `tablet bar`, so it is off by default). Trouble transitions (`link_down`, `link_degraded`, `portal`,
   `stale`, `dropped`, waiting agent requests) notify over
   `org.freedesktop.Notifications`.
 - **It opens from the icon you clicked.** The drawer springs out of the bar
@@ -218,7 +218,8 @@ middle-click checks now. The module's classes are the lamp's state: `off`,
 `held` (a probe answered through a VPN), `unchecked` (VPN connected, nothing to
 prove it works), `degraded` (some probes fail, DNS is missing something, a LAN
 probe failed, an Ethernet link negotiated below max speed, or the config is
-broken), `portal` (captive portal sign-in required), `down` (no default route),
+broken; a second class says which: `tunnel`, `lan`, `link` or `config`), `portal` (captive portal sign-in required), `down` (no default route, a held tunnel included unless something still
+answers through it),
 `connecting`, `signin`, `asking`, `stale`, `failed`, `dropped`, `broken`
 (openvpn3 cannot start) and `offline` (no daemon), plus `pulse` while it waits
 on something:
@@ -283,7 +284,7 @@ lan_probes = ["192.0.2.1:53", "nas.lan:22"]
 portal_url = ""
 egress_url = ""
 notify = true
-gantry_push = true
+gantry_push = false
 
 [[network.peer]]
 name = "nas"

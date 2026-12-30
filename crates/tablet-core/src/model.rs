@@ -100,6 +100,10 @@ pub struct ProfileView {
     /// It works: held, and its checks (when it has any) do not say
     /// otherwise. What `tablet need` waits for.
     pub usable: bool,
+    /// Why it is held and still cannot be used, once waiting for another
+    /// check settles nothing: no network, or two checks that say the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
     /// Seconds the server has been silent while bytes went out.
     pub silent_for: Option<f64>,
     /// openvpn3 is waiting on a web sign-in. The page's address carries a

@@ -31,7 +31,10 @@ pub fn lamp(s: &Snapshot) -> (&'static str, &'static str) {
         ("dropped", "dropped")
     } else if s.network.is_captive() {
         ("portal", "portal")
-    } else if s.network.seen_online && !s.network.online && held.is_empty() {
+    } else if s.network.seen_online
+        && !s.network.online
+        && held.iter().all(|h| *h == Health::Offline)
+    {
         ("down", "down")
     } else if s.doctor.broken() && held.is_empty() {
         ("broken", "rebuild")
@@ -97,7 +100,9 @@ pub fn aspect(s: &Snapshot) -> &'static str {
 
 /// A tunnel is up, whatever else is to be said of it.
 fn up(s: &Snapshot) -> bool {
-    s.profiles.iter().any(|p| p.phase == Phase::Held)
+    s.profiles
+        .iter()
+        .any(|p| matches!(p.phase, Phase::Held | Phase::Stale))
         || s.others
             .iter()
             .any(|o| o.status.kind() == crate::openvpn::Kind::Connected)
@@ -126,6 +131,16 @@ pub fn line(s: &Snapshot, cfg: &Config) -> BarLine {
     if matches!(lamp, "asking" | "signin" | "connecting") {
         class.push("pulse".into());
     }
+    if lamp == "degraded" {
+        // Whose fault it is, for what reads the VPN alone off this lamp.
+        class.push(
+            match s.word.as_str() {
+                w @ ("lan" | "link" | "config") => w,
+                _ => "tunnel",
+            }
+            .into(),
+        );
+    }
     let percentage = s
         .network
         .wifi
@@ -144,6 +159,16 @@ pub fn line(s: &Snapshot, cfg: &Config) -> BarLine {
         tooltip: escape(&tooltip(s)),
         percentage,
         aspect: Some(aspect(s).to_string()),
+    }
+}
+
+/// How long ago, to the minute: a clock in the tooltip that moved with every
+/// read would send the bar a new line for each.
+fn ago(secs: f64) -> String {
+    if secs < 60.0 {
+        "in the last minute".into()
+    } else {
+        crate::text::ago(secs)
     }
 }
 
@@ -193,7 +218,7 @@ pub fn tooltip(s: &Snapshot) -> String {
                             " \u{b7} {}/{} probes ok {}",
                             c.probes.len() - c.failed(),
                             c.probes.len(),
-                            crate::text::ago(s.now - c.at)
+                            ago(s.now - c.at)
                         ));
                     }
                     if let Some(d) = p.health.describe(c) {
@@ -274,7 +299,7 @@ pub fn tooltip(s: &Snapshot) -> String {
             let ok = lan.ok_count();
             let opt_off = lan.optional_offline();
             let active = lan.probes.len() - opt_off;
-            let ago = crate::text::ago(s.now - lan.at);
+            let ago = ago(s.now - lan.at);
             if active == 0 {
                 lines.push(format!("lan: {opt_off} optional offline {ago}"));
             } else if opt_off > 0 {
@@ -536,7 +561,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(lamp(&s), ("lan-ok", ""));
-        assert!(tooltip(&s).contains("lan: 1/1 probes ok (1 optional offline) 10s ago"));
+        assert!(tooltip(&s).contains("lan: 1/1 probes ok (1 optional offline) in the last minute"));
 
         // When a VPN is held, an offline optional LAN probe still leaves it held.
         s.profiles[0].phase = Phase::Held;
@@ -547,14 +572,14 @@ mod tests {
         s.profiles[0].phase = Phase::Off;
         s.network.lan.as_mut().unwrap().probes[1].ok = true;
         assert_eq!(lamp(&s), ("lan-ok", ""));
-        assert!(tooltip(&s).contains("lan: 2/2 probes ok 10s ago"));
+        assert!(tooltip(&s).contains("lan: 2/2 probes ok in the last minute"));
 
         // A required probe failure still degrades the lamp, while optional offline is noted.
         let probes = &mut s.network.lan.as_mut().unwrap().probes;
         probes[0].ok = false;
         probes[1].ok = false;
         assert_eq!(lamp(&s), ("degraded", "lan"));
-        assert!(tooltip(&s).contains("lan: 0/1 probes ok (1 optional offline) 10s ago"));
+        assert!(tooltip(&s).contains("lan: 0/1 probes ok (1 optional offline) in the last minute"));
 
         // Only optional probes, all offline: calm lamp and clear tooltip text.
         s.network.lan.as_mut().unwrap().probes = vec![crate::checks::Probe {
@@ -564,6 +589,6 @@ mod tests {
             ..Default::default()
         }];
         assert_eq!(lamp(&s), ("lan-ok", ""));
-        assert!(tooltip(&s).contains("lan: 1 optional offline 10s ago"));
+        assert!(tooltip(&s).contains("lan: 1 optional offline in the last minute"));
     }
 }

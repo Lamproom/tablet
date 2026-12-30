@@ -48,7 +48,7 @@ impl Default for NetworkConfig {
             portal_url: String::new(),
             egress_url: String::new(),
             notify: true,
-            gantry_push: true,
+            gantry_push: false,
             peers: vec![],
         }
     }

@@ -64,7 +64,7 @@ lan_probes = []          # e.g. ["192.0.2.1:53", "nas.lan:22"]
 portal_url = ""          # optional HTTP 204 endpoint for captive-portal detection
 egress_url = ""          # optional endpoint queried only when clicking Reveal
 notify = true            # send desktop alerts on portal, link drop, stale, or asking
-gantry_push = true       # push frames directly to Gantry's lamps.sock when present
+gantry_push = false      # also push frames to Gantry's lamps.sock; it already reads `tablet bar`
 
 # Optional named LAN peers used by `tablet why` and the Map view:
 # [[network.peer]]

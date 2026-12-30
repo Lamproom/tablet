@@ -270,13 +270,14 @@ daemon's memory, in this order:
 the session that counts: it is the time since the first byte out that
 nothing has come back since. An idle tunnel to a server without keepalives
 is not dead, however long it has been idle. Counters that go backwards start
-over.
+over, and so does the clock when this machine loses its network and when it
+gets it back: nobody was silent in between.
 
 **Health** says how a held tunnel is by its last check since it connected:
 `unchecked` (none yet, or nothing to prove anything with: no probes, no
 interface named, or a DNS nobody could look at and no answer by name),
-`good`, `offline` (a probe failed while this machine had no default route
-besides its tunnels'), `failing` (something that would have gone through the
+`good`, `offline` (this machine has no default route besides its tunnels',
+and nothing answered through the tunnel since), `failing` (something that would have gone through the
 tunnel failed, and nothing answered through it; once), `partial` (some
 failed, some answered through it), `bypassed` (what answered did not come
 through the tunnel's interface, or there is no such interface) or `dns` (the
@@ -286,8 +287,15 @@ one that fails around it nothing against it. A tunnel is **usable**, which
 is what `need` waits for, when it is held and its check says it works: not
 `failing` or `offline`, with an interface, with an answer when its DNS is
 missing something, and checked at all when it has probes. Reconnecting and a
-resume from suspend put a tunnel back to `unchecked`, and so does a change
-of its probes.
+resume from suspend put a tunnel back to `unchecked`, and so do a change
+of its probes and a network that comes back: what was checked before the
+outage proves nothing after it, a check that was still running included.
+
+A held tunnel that is not usable is **blocked**, with the reason, once waiting
+settles nothing: at once without a network, and after two checks in a row that
+say the same thing other than `failing` (which makes it stale). `connect
+--wait` and an accepted request end then with "work is connected, but ...",
+rather than wait out their time.
 
 **Red stays red** until you reconnect or dismiss it, or the tunnel is up
 again by itself. A session that fails and is then removed keeps its first
@@ -344,8 +352,8 @@ another meanwhile shares its answer, so one bad moment counts once.
 Checks run 4 seconds after a profile becomes held (not after it recovers
 from stale), every `checks.every` seconds while it is up, 15 seconds after
 any check that says it does not work, 4 seconds after a resume from suspend
-(the boot clock jumped further than the monotonic clock), when the config
-changes, and on `check`. A check of a session that is gone by the time it
+(the boot clock jumped further than the monotonic clock), when the network goes
+or comes back, when the config changes, and on `check`. A check of a session that is gone by the time it
 finishes, or of a connection before the one there is now, is thrown away.
 
 ## Doctor
@@ -393,12 +401,12 @@ The lamp, most urgent first:
 | `failed` | A profile failed | `icon_off failed` |
 | `dropped` | A profile dropped | `icon_off dropped` |
 | `portal` | Captive portal sign-in required | `icon_off portal` |
-| `down` | No default route (after being online) and no held profile | `icon_off down` |
+| `down` | No default route (after being online), and no tunnel is held that something still answers through | `icon_off down` |
 | `broken` | openvpn3 is broken and nothing is held | `icon_broken rebuild` |
 | `stale` | A profile is stale | `icon_off stale` |
 | `connecting` | A profile is starting or reconnecting | `icon_off …` |
 | `degraded` | A held profile's checks find fault with it | `icon_on` and `probes`, `route`, `dns` or `offline` |
-| `degraded` | A required LAN probe failed | `icon_off lan` |
+| `degraded` | A required LAN probe failed, or the portal check got an answer that is neither all clear nor a sign-in page | `icon_off lan` |
 | `offline` | Nobody could read openvpn3's sessions yet (connecting is refused meanwhile) | `icon_off` |
 | `degraded` | The config cannot be used | `config` |
 | `held` | A held profile's health is good | `icon_on` |
@@ -409,7 +417,11 @@ The lamp, most urgent first:
 | `off` | Otherwise | `icon_off` |
 
 With `bar.words = false` only the glyph shows. The class is the lamp, then
-`pulse` for `asking`, `signin` and `connecting`; `alt` is the lamp. The
+`pulse` for `asking`, `signin` and `connecting`, and for `degraded` whose
+fault it is (`lan`, `link`, `config` or `tunnel`), so that a reader who only
+cares for the VPN can tell; `alt` is the lamp. Ages in the tooltip under a
+minute read "in the last minute", so that a clock alone never sends the bar a
+new line. The
 tooltip has a line per request and per profile (with its connected time,
 device and checks, or its reason), the doctor's summary when openvpn3 is
 broken, and the clicks. Text and tooltip are escaped for Pango markup.
@@ -592,8 +604,8 @@ subscribed, the daemon starts `tablet-board` (next to `tablet`, else on
 
 The snapshot (`tablet status --json`) is `version`, `now`, `lamp`, `word`,
 `profiles` (each `name`, `default`, `ovpn`, `phase`, `since`,
-`connected_at`, `reason`, `session`, `checks`, `health`, `usable`,
-`silent_for`, `signin_page` and `busy`), `others` (sessions without a profile), `asks`, `doctor`,
+`connected_at`, `reason`, `session`, `checks`, `health`, `usable`, `blocked`
+(why a held one cannot be used, when waiting settles nothing), `silent_for`, `signin_page` and `busy`), `others` (sessions without a profile), `asks`, `doctor`,
 `history` (newest first, at most 40), `openvpn3` (the session manager is
 running), `unknown` (no scan has worked yet), `config_error` and `network`
 (`backend`, `online`, `seen_online`, `default_device`, `default_gateway`,
@@ -655,7 +667,7 @@ separators or marks that turn text around where it comes in.
 | `network.portal_url` | `""` | Optional HTTP 204 endpoint for captive-portal detection |
 | `network.egress_url` | `""` | Optional HTTP/HTTPS endpoint queried only when clicking Reveal |
 | `network.notify` | `true` | Send desktop notifications on link/portal/stale/dropped/ask transitions |
-| `network.gantry_push` | `true` | Push bar frames directly to Gantry's `lamps.sock` when present |
+| `network.gantry_push` | `false` | Also push bar frames to Gantry's `lamps.sock`. Gantry runs `tablet bar` like any module, so it has them already |
 | `network.peer[]` | `[]` | `{ name, host, note, optional }`: named LAN peers for `tablet why`, the Map view, and marking optional LAN probes whose offline state is informational instead of a warning |
 
 Unknown keys, duplicate or empty profile names, two profiles with one

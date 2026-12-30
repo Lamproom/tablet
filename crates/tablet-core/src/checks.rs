@@ -690,6 +690,12 @@ impl Silence {
         self.unanswered.map(|t| now - t)
     }
 
+    /// The clock starts over, and the counters stay known: the machine lost
+    /// its network or got it back, and no silence before that counts.
+    pub fn restart(&mut self) {
+        self.unanswered = None;
+    }
+
     pub fn reset(&mut self) {
         *self = Silence::default();
     }

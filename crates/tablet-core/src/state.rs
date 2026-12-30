@@ -21,6 +21,8 @@ pub struct NoticeEvent {
     pub body: String,
     /// `low`, `normal`, or `critical`.
     pub urgency: &'static str,
+    /// It asks something of you, so it has a button that opens the drawer.
+    pub opens: bool,
 }
 
 /// How long a network outage or speed downgrade must persist before alerting.
@@ -114,6 +116,10 @@ struct Track {
     /// Checks in a row in which no probe answered through the tunnel.
     fails: u32,
     checking: bool,
+    /// Checks in a row that left it held and not usable for a reason that
+    /// is not the tunnel failing (its DNS, no interface): waiting for more
+    /// of them settles nothing.
+    unusable: u32,
     /// Goes up with every connection: what was checked of an earlier one
     /// proves nothing about this one.
     epoch: u64,
@@ -173,6 +179,8 @@ pub struct Model {
     link_down_notified: bool,
     degraded_since: Option<(String, String, f64)>,
     degraded_notified: bool,
+    /// A captive portal was seen, and nothing has shown it gone yet.
+    portal_seen: bool,
     last_notice: BTreeMap<String, f64>,
     bar_line: String,
     pub snap: Snapshot,
@@ -204,7 +212,23 @@ impl Model {
 
     /// This machine has (or lost) its way out.
     pub fn set_offline(&mut self, offline: bool) {
+        if self.offline == offline {
+            return;
+        }
         self.offline = offline;
+        // What was known of a tunnel is of the network it had: a check from
+        // before proves nothing, and nobody was silent in between.
+        for (name, t) in &mut self.tracks {
+            t.silence.restart();
+            if matches!(t.phase, Phase::Held | Phase::Stale) {
+                t.epoch += 1;
+                t.unusable = 0;
+                if t.phase == Phase::Held && !offline {
+                    t.checks = None;
+                }
+                self.pending_effects.push(Effect::Check(name.clone()));
+            }
+        }
     }
 
     fn queue_notice(&mut self, kind: impl Into<String>, notice: NoticeEvent, wall: f64) {
@@ -242,6 +266,7 @@ impl Model {
         if ctx_changed {
             net.lan = None;
             net.portal_page = false;
+            self.portal_seen = false;
         } else if net.lan.is_none() {
             net.lan = prev_lan;
             net.portal_page = prev_portal_page;
@@ -297,8 +322,9 @@ impl Model {
                 self.degraded_notified = false;
             }
         }
-        self.offline = !net.online && net.seen_online;
+        let offline = !net.online && net.seen_online;
         self.network = net;
+        self.set_offline(offline);
     }
 
     /// Stores the latest LAN/portal check outcome and alerts on portal transitions.
@@ -308,7 +334,7 @@ impl Model {
         portal_page: bool,
         wall: f64,
     ) {
-        let was_captive = self.network.is_captive();
+        let was_captive = self.portal_seen;
         let now_captive = check.portal.is_captive();
         for pr in &mut check.probes {
             pr.optional = crate::view::is_optional_probe(&pr.target, &self.cfg.network.peers);
@@ -333,10 +359,12 @@ impl Model {
                     summary: "Captive portal".into(),
                     body: format!("{host} requires sign-in"),
                     urgency: "normal",
+                    opens: true,
                 },
                 wall,
             );
-        } else if was_captive && !now_captive {
+        } else if was_captive && check.portal == crate::network::PortalState::Clear {
+            // Only an answer that says so: a check that failed clears nothing.
             let e = Entry {
                 at: wall,
                 profile: String::new(),
@@ -345,6 +373,11 @@ impl Model {
             };
             self.history.push(e.clone());
             self.pending_effects.push(Effect::History(e));
+        }
+        match check.portal {
+            crate::network::PortalState::Captive { .. } => self.portal_seen = true,
+            crate::network::PortalState::Clear => self.portal_seen = false,
+            crate::network::PortalState::Suspected => {}
         }
         self.network.portal_page = portal_page && now_captive;
         self.network.lan = Some(check);
@@ -463,6 +496,24 @@ impl Model {
             self.session(read, s, now);
         }
         self.unread = scan.listed.iter().any(|p| !self.sessions.contains_key(p));
+    }
+
+    /// The WireGuard links as they are, when openvpn3's sessions could not
+    /// be read: those come from the kernel, and nobody else speaks for them.
+    pub fn wireguard(&mut self, read: u64, links: Vec<Session>, now: f64) {
+        let gone: Vec<String> = self
+            .sessions
+            .keys()
+            .filter(|p| p.starts_with("wg:") && !links.iter().any(|s| &s.path == *p))
+            .filter(|p| self.read_at.get(*p) < Some(&read))
+            .cloned()
+            .collect();
+        for p in gone {
+            self.bury(p, read);
+        }
+        for s in links {
+            self.session(read, s, now);
+        }
     }
 
     fn bury(&mut self, path: String, read: u64) {
@@ -600,6 +651,7 @@ impl Model {
         t.start_error = None;
         t.stopping = None;
         t.fails = 0;
+        t.unusable = 0;
         t.epoch += 1;
         t.silence.reset();
         Ok(id)
@@ -758,6 +810,12 @@ impl Model {
             Health::Unchecked if !r.probes.is_empty() && !r.answered() => {}
             _ => t.fails = 0,
         }
+        // Failing twice makes it stale, which says enough by itself.
+        if works(&r) || r.health() == Health::Failing {
+            t.unusable = 0;
+        } else {
+            t.unusable += 1;
+        }
         t.checks = Some(r);
     }
 
@@ -832,6 +890,7 @@ impl Model {
                 summary: format!("{req_who} wants {req_prof}"),
                 body: req_reason,
                 urgency: "normal",
+                opens: true,
             }));
         }
         Ok(id)
@@ -897,6 +956,7 @@ impl Model {
                     summary: "Network down".into(),
                     body: "No default route is active.".into(),
                     urgency: "critical",
+                    opens: false,
                 }));
             }
         }
@@ -916,6 +976,7 @@ impl Model {
                     summary: "Link speed degraded".into(),
                     body: detail,
                     urgency: "normal",
+                    opens: false,
                 }));
             }
         }
@@ -976,6 +1037,7 @@ impl Model {
                     t.trying_since = None;
                     t.accepted = 0;
                     t.fails = 0;
+                    t.unusable = 0;
                     t.checks = None;
                     t.silence.reset();
                     t.silence
@@ -992,6 +1054,7 @@ impl Model {
                     // once it is back.
                     t.epoch += 1;
                     t.fails = 0;
+                    t.unusable = 0;
                     t.checks = None;
                     t.silence.reset();
                 }
@@ -1039,6 +1102,7 @@ impl Model {
                         t.connected_at = None;
                         t.checks = None;
                         t.fails = 0;
+                        t.unusable = 0;
                         t.silence.reset();
                     }
                 }
@@ -1075,6 +1139,7 @@ impl Model {
                                 } else {
                                     "normal"
                                 },
+                                opens: false,
                             }));
                         }
                     }
@@ -1104,20 +1169,38 @@ impl Model {
                 None
             };
             let health = match (&t.checks, phase) {
+                // No network under it. Only an answer through the tunnel
+                // since then says otherwise (a server on a local link).
+                (r, Phase::Held)
+                    if self.offline && !r.as_ref().is_some_and(|r| r.offline && r.answered()) =>
+                {
+                    Health::Offline
+                }
                 (Some(r), Phase::Held) => r.health(),
                 _ => Health::Unchecked,
             };
             let usable = phase == Phase::Held
-                && match (health, &t.checks) {
-                    (Health::Unchecked, checks) => p.probes.is_empty() || checks.is_some(),
-                    (Health::Failing | Health::Offline, _) => false,
-                    (_, Some(r)) if r.no_device.is_some() => false,
-                    (Health::Dns, Some(r)) => r.probes.is_empty() || r.answered(),
-                    _ => true,
+                && health != Health::Offline
+                && match &t.checks {
+                    Some(r) => works(r),
+                    None => p.probes.is_empty(),
                 };
+            let blocked = match &t.checks {
+                _ if phase != Phase::Held || usable => None,
+                _ if health == Health::Offline => {
+                    Some("this machine has no network (no default route)".to_string())
+                }
+                Some(r) if t.unusable >= 2 => Some(
+                    health
+                        .describe(r)
+                        .unwrap_or_else(|| "its checks do not show that it works".into()),
+                ),
+                _ => None,
+            };
             views.push(ProfileView {
                 health,
                 usable,
+                blocked,
                 name: p.name.clone(),
                 default: default.as_deref() == Some(&p.name),
                 ovpn: crate::paths::tilde(&p.ovpn_path()),
@@ -1142,6 +1225,11 @@ impl Model {
             };
             if v.usable {
                 settled.push((a.id, Ok(())));
+            } else if a.accepted
+                && let Some(why) = &v.blocked
+            {
+                // Connected, and nobody is left to wait for.
+                settled.push((a.id, Err(format!("{} is connected, but {why}", a.profile))));
             } else if a.accepted && v.since >= a.accepted_at {
                 // What you said yes to did not work out.
                 let why = v.reason.clone().unwrap_or_default();
@@ -1207,6 +1295,17 @@ impl Model {
         }
         self.snap = snap;
         effects
+    }
+}
+
+/// A held tunnel's last check says it can be used.
+fn works(r: &Report) -> bool {
+    match r.health() {
+        Health::Failing | Health::Offline => false,
+        Health::Unchecked => true,
+        _ if r.no_device.is_some() => false,
+        Health::Dns => r.probes.is_empty() || r.answered(),
+        _ => true,
     }
 }
 
@@ -2882,7 +2981,7 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         sessions(&mut m, vec![s.clone()], 0.0);
         m.refresh(0.0);
         s.stats.insert("BYTES_OUT".into(), 900);
-        read(&mut m, s, 10.0);
+        read(&mut m, s.clone(), 10.0);
         m.refresh(24.0);
         let quiet = |m: &Model| m.snap.profile("work").unwrap().silent_for;
         assert_eq!(quiet(&m), None, "too short to mention");
@@ -2891,9 +2990,80 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         m.set_offline(true);
         m.refresh(150.0);
         assert_eq!(phase(&m), Phase::Held);
+        // Back again, the time without a network was nobody's silence.
         m.set_offline(false);
         m.refresh(151.0);
-        assert_eq!(phase(&m), Phase::Stale);
+        assert_eq!(phase(&m), Phase::Held);
+        assert_eq!(quiet(&m), None);
+        s.stats.insert("BYTES_OUT".into(), 1800);
+        read(&mut m, s, 152.0);
+        m.refresh(152.0 + 90.0);
+        assert_eq!(phase(&m), Phase::Stale, "silence from then on counts");
+    }
+
+    #[test]
+    fn a_tunnel_without_a_network_is_not_usable() {
+        let up = |online| crate::network::NetworkSnapshot {
+            online,
+            default_device: online.then(|| "eno1".into()),
+            ..Default::default()
+        };
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.set_network(up(true), 0.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 0.0)],
+            0.0,
+        );
+        m.refresh(0.0);
+        let of = m.checking("work");
+        m.checked("work", &of, report(true));
+        m.refresh(1.0);
+        assert_eq!(m.snap.lamp, "held");
+        assert!(m.snap.profile("work").unwrap().usable);
+
+        m.set_network(up(false), 2.0);
+        let e = m.refresh(2.0);
+        assert!(e.contains(&Effect::Check("work".into())));
+        assert_eq!(m.snap.lamp, "down");
+        let p = m.snap.profile("work").unwrap();
+        assert!(!p.usable && p.blocked.is_some());
+
+        // Back again: not believed until it is checked again, and one that
+        // began before the outage says nothing.
+        m.set_network(up(true), 9.0);
+        let e = m.refresh(9.0);
+        assert!(e.contains(&Effect::Check("work".into())));
+        assert_eq!(m.snap.lamp, "unchecked");
+        m.checked("work", &of, report(true));
+        m.refresh(10.0);
+        assert_eq!(m.snap.lamp, "unchecked");
+        let of = m.checking("work");
+        m.checked("work", &of, report(true));
+        m.refresh(11.0);
+        assert_eq!(m.snap.lamp, "held");
+    }
+
+    #[test]
+    fn a_portal_check_that_fails_clears_nothing() {
+        use crate::network::{LanCheck, PortalState};
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        let check = |portal| LanCheck {
+            portal,
+            ..Default::default()
+        };
+        let cleared = |m: &Model| m.history.iter().any(|e| e.what == "portal_cleared");
+        m.set_lan_check(
+            check(PortalState::Captive {
+                portal_host: "portal.example".into(),
+            }),
+            true,
+            0.0,
+        );
+        m.set_lan_check(check(PortalState::Suspected), false, 10.0);
+        assert!(!cleared(&m));
+        m.set_lan_check(check(PortalState::Clear), false, 20.0);
+        assert!(cleared(&m));
     }
 
     #[test]
