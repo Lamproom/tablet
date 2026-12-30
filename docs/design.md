@@ -509,7 +509,10 @@ A button, or what Enter does, counts only once it has been there for 0.4
 seconds, so the second of two quick clicks does nothing to what the first one
 brought. Held and stale have the same buttons in the same places, and
 Reconnect on a held one takes a second press (within 4 seconds, and not the
-second click of two), like `r`.
+second click of two), like `r`. What the second press would do stands in the
+footer until then, so nothing moves under the pointer, and a press on another
+button only takes the first one back. A button that a rebuild or a notice
+moved counts as new in its place.
 
 ## Agents
 

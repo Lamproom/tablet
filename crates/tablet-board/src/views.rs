@@ -371,7 +371,12 @@ pub fn now_network_cards(d: &Rc<Board>, s: &Snapshot, cfg: &Config) -> Vec<gtk::
             open_wifi.set_widget_name("wifi:open");
             open_wifi.set_focus_on_click(false);
             let bd = d.clone();
-            open_wifi.connect_clicked(move |_| bd.open_wifi_tab());
+            d.register_drawn("wifi:open");
+            open_wifi.connect_clicked(move |_| {
+                if bd.settled("wifi:open") && !bd.cancels_first_press(None) {
+                    bd.open_wifi_tab();
+                }
+            });
             btns.append(&open_wifi);
             c.append(&btns);
         }
@@ -452,7 +457,12 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
     hidden_btn.set_sensitive(online);
     {
         let bd = d.clone();
-        hidden_btn.connect_clicked(move |_| bd.toggle_hidden_wifi());
+        d.register_drawn("wifi:hidden");
+        hidden_btn.connect_clicked(move |_| {
+            if bd.settled("wifi:hidden") && !bd.cancels_first_press(None) {
+                bd.toggle_hidden_wifi();
+            }
+        });
     }
     act_box.append(&hidden_btn);
     bar.append(&act_box);
@@ -460,6 +470,15 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
 
     // Hidden network join form lives above the filter so filtering never tears it down.
     if d.wifi_hidden_open() {
+        d.register_drawn("wifi:hidden:join");
+        d.register_drawn("wifi:hidden:cancel");
+    }
+    if d.wifi_hidden_open()
+        && let Some((form, join)) = d.wifi_hidden_form()
+    {
+        join.set_sensitive(online);
+        content.append(&form);
+    } else if d.wifi_hidden_open() {
         let hc = kit::card(None, Emphasis::Selected);
         let badge = kit::badge("HIDDEN", Some(Status::Frost));
         hc.append(&kit::heading(
@@ -525,8 +544,13 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
             })
         };
         {
+            let bd = d.clone();
             let sh = submit_hidden.clone();
-            join.connect_clicked(move |_| sh());
+            join.connect_clicked(move |_| {
+                if bd.settled("wifi:hidden:join") && !bd.cancels_first_press(None) {
+                    sh();
+                }
+            });
         }
         {
             let p_in = pw_in.downgrade();
@@ -548,6 +572,9 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
             let s_in = ssid_in.downgrade();
             let p_in = pw_in.downgrade();
             cancel.connect_clicked(move |_| {
+                if !bd.settled("wifi:hidden:cancel") || bd.cancels_first_press(None) {
+                    return;
+                }
                 if let Some(s_in) = s_in.upgrade() {
                     s_in.set_text("");
                 }
@@ -565,6 +592,7 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
         hc.append(&auto_chk);
         hc.append(&btns);
         content.append(&hc);
+        d.set_wifi_hidden_form(&hc, &join);
         if d.take_wifi_focus_form() {
             ssid_in.grab_focus();
         }
@@ -612,6 +640,7 @@ pub fn refresh_wifi_in_place(d: &Rc<Board>, s: &Snapshot) {
     d.sync_wifi_radio(s.network.wifi.powered, d.is_online());
     if let (Some(lb), Some(cb)) = (d.wifi_list_widget(), d.wifi_count_widget()) {
         d.stash_wifi_pw_draft();
+        d.before_rebuild();
         let focused = d.save_and_clear_focus_in(&lb);
         bar_anchor::widgets::clear(&lb);
         populate_wifi_list(d, &lb, &cb, s);
@@ -824,16 +853,28 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                 go.set_focus_on_click(false);
                 go.set_sensitive(online);
                 go.add_css_class("primary");
-                go.connect_clicked(move |_| submit_sel());
+                let bd = d.clone();
+                let key = format!("wifi:connect:{}", net.ssid);
+                d.register_drawn(&key);
+                go.connect_clicked(move |_| {
+                    if bd.settled(&key) && !bd.cancels_first_press(None) {
+                        submit_sel();
+                    }
+                });
                 btns.append(&go);
             }
             let cancel = gtk::Button::with_label("Cancel");
-            cancel.set_widget_name(&format!("wifi:cancel:{}", net.ssid));
+            let key = format!("wifi:cancel:{}", net.ssid);
+            cancel.set_widget_name(&key);
+            d.register_drawn(&key);
             cancel.set_focus_on_click(false);
             {
                 let bd = d.clone();
                 let cpw = clear_pw.clone();
                 cancel.connect_clicked(move |_| {
+                    if !bd.settled(&key) || bd.cancels_first_press(None) {
+                        return;
+                    }
                     if let Some(p) = cpw.as_ref().and_then(|w| w.upgrade()) {
                         p.set_text("");
                     }
@@ -855,6 +896,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                 let cpw = clear_pw;
                 forget.connect_clicked(move |_| {
                     if !bd.settled(&key_c)
+                        || bd.cancels_first_press(Some(&key_c))
                         || bd.just_pressed(&key_c)
                         || !bd.confirm_again(&key_c, &prompt)
                     {
@@ -874,6 +916,8 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                 d.set_wifi_pw(Some(p.clone()));
                 if d.take_wifi_focus_form() {
                     p.grab_focus();
+                    // After what is typed already, not over it.
+                    p.set_position(-1);
                 }
             }
         } else {
@@ -923,7 +967,13 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                 pick.add_css_class("flat-chip");
                 let bd = d.clone();
                 let ssid = net.ssid.clone();
-                pick.connect_clicked(move |_| bd.set_wifi_selected(Some(ssid.clone())));
+                let key = format!("wifi:join:{}", net.ssid);
+                d.register_drawn(&key);
+                pick.connect_clicked(move |_| {
+                    if bd.settled(&key) && !bd.cancels_first_press(None) {
+                        bd.set_wifi_selected(Some(ssid.clone()));
+                    }
+                });
                 pick.upcast()
             };
 
@@ -1294,7 +1344,12 @@ pub fn render_map(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot, cfg: &Config)
         btn.set_sensitive(d.is_online());
         btn.add_css_class("flat-chip");
         let bd = d.clone();
-        btn.connect_clicked(move |_| bd.toggle_egress_reveal());
+        d.register_drawn("map:egress");
+        btn.connect_clicked(move |_| {
+            if bd.settled("map:egress") {
+                bd.toggle_egress_reveal();
+            }
+        });
         erow.append(&btn);
     } else {
         erow.append(&kit::label(
@@ -1876,6 +1931,15 @@ pub fn checks_why_card(d: &Rc<Board>) -> gtk::Box {
     entry.set_placeholder_text(Some("host or peer (e.g. api.corp.example.com)"));
     entry.set_hexpand(true);
     entry.set_text(&d.why_host());
+    {
+        // Checks may be rebuilt before it is run.
+        let bd = Rc::downgrade(d);
+        entry.connect_changed(move |e| {
+            if let Some(d) = bd.upgrade() {
+                d.set_why_host(e.text().to_string());
+            }
+        });
+    }
     let run_btn = gtk::Button::with_label("Trace");
     run_btn.set_widget_name("checks:why:run");
     run_btn.set_focus_on_click(false);

@@ -36,3 +36,12 @@
   padding: 6px 9px;
 }
 .k-radio-bar .actions button:disabled { opacity: 0.50; }
+
+/* The list in an opened dropdown: GTK paints its own background there, white
+   under the light theme, with the suite's light text on it. */
+window.drawer dropdown popover listview { background: transparent; color: @ba_fg; }
+window.drawer dropdown popover listview > row:hover,
+window.drawer dropdown popover listview > row:focus { background: alpha(@ba_fg, 0.12); }
+
+/* What a second press would do, in place of the keys. */
+.footer .prompt { color: @ba_bright; font-weight: bold; }

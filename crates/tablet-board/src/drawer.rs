@@ -414,10 +414,11 @@ pub struct Board {
 
     header: Header,
     notice: Notice,
-    #[cfg_attr(not(test), allow(dead_code))]
     panel: gtk::Box,
     footer_box: gtk::Box,
     last_hints: RefCell<Vec<(&'static str, &'static str)>>,
+    /// The footer says what a second press would do, instead of the keys.
+    prompting: Cell<bool>,
     /// Daemon liveness and quiet-period ping state.
     live: Cell<Liveness>,
     /// The stream is back and its first snapshot has not come yet.
@@ -433,6 +434,10 @@ pub struct Board {
     since: RefCell<HashMap<String, Instant>>,
     /// The buttons there are.
     drawn: RefCell<HashSet<String>>,
+    /// Where each was when last looked at, and when a rebuild last moved
+    /// things.
+    places: RefCell<HashMap<String, (i32, i32)>>,
+    rebuilt_at: Cell<Option<Instant>>,
     ask: gtk::Box,
     built_ask: RefCell<String>,
     ask_tickers: RefCell<Vec<Ticker>>,
@@ -445,6 +450,9 @@ pub struct Board {
     wifi_filter: RefCell<String>,
     wifi_selected: RefCell<Option<String>>,
     wifi_hidden_open: Cell<bool>,
+    /// The hidden network's form while it is open, and its Join button: a
+    /// rebuild puts the same one back, with what was typed in it.
+    wifi_hidden_form: RefCell<Option<(gtk::Box, gtk::Button)>>,
     wifi_list: RefCell<Option<gtk::Box>>,
     wifi_radio: RefCell<Option<kit::SwitchHandle>>,
     wifi_count: RefCell<Option<gtk::Label>>,
@@ -533,6 +541,7 @@ impl Board {
             panel,
             footer_box,
             last_hints: RefCell::new(vec![]),
+            prompting: Cell::new(false),
             live: Cell::new(Liveness::default()),
             relinked: Cell::new(false),
             unfocused: Cell::new(false),
@@ -540,6 +549,8 @@ impl Board {
             first_press: Cell::new(None),
             since: RefCell::new(HashMap::new()),
             drawn: RefCell::new(HashSet::new()),
+            places: RefCell::new(HashMap::new()),
+            rebuilt_at: Cell::new(None),
             ask,
             built_ask: RefCell::new(String::new()),
             ask_tickers: RefCell::new(vec![]),
@@ -552,6 +563,7 @@ impl Board {
             wifi_filter: RefCell::new(String::new()),
             wifi_selected: RefCell::new(None),
             wifi_hidden_open: Cell::new(false),
+            wifi_hidden_form: RefCell::new(None),
             wifi_list: RefCell::new(None),
             wifi_radio: RefCell::new(None),
             wifi_count: RefCell::new(None),
@@ -599,17 +611,32 @@ impl Board {
             }
         });
         // What one open was about is forgotten when it closes.
+        // The notice comes and goes above everything, and moves it.
+        for prop in ["visible", "label"] {
+            let w = Rc::downgrade(self);
+            self.notice
+                .widget()
+                .connect_notify_local(Some(prop), move |_, _| {
+                    if let Some(d) = w.upgrade().filter(|d| d.drawer.is_open()) {
+                        d.before_rebuild();
+                    }
+                });
+        }
         let w = Rc::downgrade(self);
         self.drawer.on_close(move |_| {
             if let Some(d) = w.upgrade() {
                 d.unfocused.set(false);
                 d.again.borrow_mut().reset();
+                d.end_prompt();
                 d.since.borrow_mut().clear();
+                d.places.borrow_mut().clear();
+                d.rebuilt_at.set(None);
                 // Clear revealed egress IP and transient Wi-Fi prompts on close.
                 d.egress_ip.borrow_mut().take();
                 d.egress_pending.set(false);
                 d.wifi_selected.borrow_mut().take();
                 d.wifi_hidden_open.set(false);
+                d.wifi_hidden_form.borrow_mut().take();
                 d.wifi_filter.borrow_mut().clear();
                 d.wifi_list.borrow_mut().take();
                 d.wifi_radio.borrow_mut().take();
@@ -747,14 +774,12 @@ impl Board {
                 }
                 self.egress_pending.set(false);
                 *self.egress_ip.borrow_mut() = Some(ip);
-                self.built.borrow_mut().clear();
-                self.render();
+                self.redraw_map();
             }
             Msg::EgressFailed(e) => {
                 self.egress_pending.set(false);
                 if self.drawer.is_open() {
-                    self.built.borrow_mut().clear();
-                    self.render();
+                    self.redraw_map();
                     self.flash(&e, true);
                 }
             }
@@ -882,6 +907,7 @@ impl Board {
 
     pub(crate) fn clear_wifi_state_quiet(&self) {
         self.wifi_hidden_open.set(false);
+        self.wifi_hidden_form.borrow_mut().take();
         self.wifi_selected.borrow_mut().take();
         self.wifi_focus_form.set(false);
         self.wifi_pw.borrow_mut().take();
@@ -932,6 +958,7 @@ impl Board {
     pub(crate) fn set_wifi_selected(self: &Rc<Self>, ssid: Option<String>) {
         if ssid.is_some() {
             self.wifi_hidden_open.set(false);
+            self.wifi_hidden_form.borrow_mut().take();
         }
         self.wifi_focus_form.set(ssid.is_some());
         self.clear_wifi_pw();
@@ -940,6 +967,14 @@ impl Board {
         *self.wifi_selected.borrow_mut() = ssid;
         self.built.borrow_mut().clear();
         self.render();
+    }
+
+    pub(crate) fn wifi_hidden_form(&self) -> Option<(gtk::Box, gtk::Button)> {
+        self.wifi_hidden_form.borrow().clone()
+    }
+
+    pub(crate) fn set_wifi_hidden_form(&self, form: &gtk::Box, join: &gtk::Button) {
+        *self.wifi_hidden_form.borrow_mut() = Some((form.clone(), join.clone()));
     }
 
     pub(crate) fn wifi_hidden_open(&self) -> bool {
@@ -955,6 +990,7 @@ impl Board {
             self.wifi_auto_draft.set(None);
         }
         self.wifi_hidden_open.set(open);
+        self.wifi_hidden_form.borrow_mut().take();
         self.wifi_focus_form.set(open);
         self.built.borrow_mut().clear();
         self.render();
@@ -972,12 +1008,24 @@ impl Board {
         self.set_tab(Tab::Wifi);
     }
 
+    /// The other tabs do not show the egress address.
+    fn redraw_map(self: &Rc<Self>) {
+        if self.tab.get() == Tab::Map {
+            self.built.borrow_mut().clear();
+            self.render();
+        }
+    }
+
     pub(crate) fn egress_ip(&self) -> Option<String> {
         self.egress_ip.borrow().clone()
     }
 
     pub(crate) fn egress_pending(&self) -> bool {
         self.egress_pending.get()
+    }
+
+    pub(crate) fn set_why_host(&self, host: String) {
+        *self.why_host.borrow_mut() = host;
     }
 
     pub(crate) fn why_host(&self) -> String {
@@ -1269,6 +1317,7 @@ impl Board {
     /// first press waiting for its second is forgotten.
     fn flash(&self, text: &str, error: bool) {
         self.again.borrow_mut().reset();
+        self.end_prompt();
         let (tone, lasts) = if error {
             (Tone::Error, ERROR_FOR)
         } else {
@@ -1364,6 +1413,10 @@ impl Board {
         }
         // While typing in any entry, let GTK keep Return, BackSpace/Delete repeats, and arrows.
         if p.in_entry {
+            // Held, it would go on into the next field, or submit again.
+            if !p.fresh && matches!(p.key, gdk::Key::Return | gdk::Key::KP_Enter) {
+                return glib::Propagation::Stop;
+            }
             return glib::Propagation::Proceed;
         }
         if matches!(
@@ -1434,11 +1487,37 @@ impl Board {
     pub(crate) fn confirm_again(&self, key: &str, prompt: &str) -> bool {
         let now = Instant::now();
         if self.again.borrow_mut().press(key, now) {
+            self.end_prompt();
             return true;
         }
         self.first_press.set(Some(now));
-        self.notice.flash(prompt, Tone::Info, NOTICE_FOR);
+        self.prompt(prompt);
         false
+    }
+
+    /// Says what a second press would do, where the keys are listed: a line
+    /// at the top would push the button out from under the pointer.
+    fn prompt(&self, text: &str) {
+        self.notice.end_flash();
+        let b = &self.footer_box;
+        if !self.prompting.replace(true) {
+            b.set_size_request(-1, b.height());
+        }
+        clear(b);
+        let l = kit::ellipsized(text, &["prompt"], gtk::pango::EllipsizeMode::Middle);
+        l.set_xalign(0.0);
+        b.append(&l);
+    }
+
+    /// Lists the keys again.
+    fn end_prompt(&self) {
+        if self.prompting.replace(false) {
+            self.footer_box.set_size_request(-1, -1);
+            self.last_hints.borrow_mut().clear();
+            if let Some(s) = self.snap.borrow().as_ref() {
+                self.render_footer(s);
+            }
+        }
     }
 
     /// Whether reconnecting a tunnel that works was asked for twice. Asks for
@@ -1466,8 +1545,64 @@ impl Board {
             .or_insert_with(Instant::now);
     }
 
+    /// A button that is not where it was before the last rebuild came to
+    /// its place with that rebuild: another was under the pointer until then.
+    fn note_places(&self) {
+        fn walk(w: &gtk::Widget, panel: &gtk::Box, out: &mut HashMap<String, (i32, i32)>) {
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                let name = c.widget_name();
+                if name.contains(':')
+                    && let Some(at) = c.compute_point(panel, &gtk::graphene::Point::zero())
+                {
+                    out.insert(name.to_string(), (at.x() as i32, at.y() as i32));
+                }
+                walk(&c, panel, out);
+                child = c.next_sibling();
+            }
+        }
+        let mut now = HashMap::new();
+        walk(self.ask.upcast_ref(), &self.panel, &mut now);
+        walk(self.content.upcast_ref(), &self.panel, &mut now);
+        let old = self.places.replace(now);
+        let Some(rebuilt) = self.rebuilt_at.get() else {
+            return;
+        };
+        let mut since = self.since.borrow_mut();
+        for (name, at) in self.places.borrow().iter() {
+            if old.get(name).is_some_and(|o| o != at)
+                && let Some(s) = since.get_mut(name)
+            {
+                *s = (*s).max(rebuilt);
+            }
+        }
+    }
+
+    /// Notes where everything is, before a rebuild moves it.
+    pub(crate) fn before_rebuild(&self) {
+        self.note_places();
+        self.rebuilt_at.set(Some(Instant::now()));
+    }
+
+    /// A first press is waiting for its second: a press on another button
+    /// takes it back, and does nothing else.
+    pub(crate) fn cancels_first_press(&self, key: Option<&str>) -> bool {
+        let other = self
+            .again
+            .borrow()
+            .armed(Instant::now())
+            .is_some_and(|k| Some(k) != key);
+        if other {
+            self.flash("Nothing done", false);
+        }
+        other
+    }
+
     /// `name` has been on offer long enough to be what a press was for.
     pub(crate) fn settled(&self, name: &str) -> bool {
+        if !name.starts_with(PRIMARY) {
+            self.note_places();
+        }
         self.since
             .borrow()
             .get(name)
@@ -1491,9 +1626,18 @@ impl Board {
         });
     }
 
+    /// Where a tab starts, stopping a wheel's scroll that is still running
+    /// (switching kinetic scrolling off is what cancels it).
+    fn scroll_to_top(&self) {
+        self.scroll.set_kinetic_scrolling(false);
+        self.scroll.vadjustment().set_value(0.0);
+        self.scroll.set_kinetic_scrolling(true);
+    }
+
     fn set_tab(self: &Rc<Self>, tab: Tab) {
         self.tabs.select(tab);
         if self.tab.replace(tab) != tab {
+            self.scroll_to_top();
             self.built.borrow_mut().clear();
             self.render();
         }
@@ -1515,6 +1659,7 @@ impl Board {
                     me.tab
                         .set(asked.unwrap_or(if broken { Tab::Doctor } else { Tab::Now }));
                     me.invalidate_all();
+                    me.scroll_to_top();
                     // A minute with a hole in it is not a minute.
                     let now = tablet_core::now();
                     me.graphs.borrow_mut().retain(|_, t| now - t.at < 5.0);
@@ -1524,6 +1669,7 @@ impl Board {
                     if let Some(t) = asked
                         && me.tab.replace(t) != t
                     {
+                        me.scroll_to_top();
                         me.built.borrow_mut().clear();
                     }
                 }
@@ -1548,6 +1694,9 @@ impl Board {
                         .is_ok_and(|r| r.ok);
                 let _ = tx.send_blocking(Msg::Pong { seq, ok });
             });
+        }
+        if self.again.borrow().armed(Instant::now()).is_none() {
+            self.end_prompt();
         }
         let now = tablet_core::now();
         let devices: Vec<String> = self
@@ -1612,6 +1761,7 @@ impl Board {
         let mut ask_changed = false;
         if *self.built_ask.borrow() != ask_sig {
             ask_changed = true;
+            self.before_rebuild();
             *self.built_ask.borrow_mut() = ask_sig;
             let focused_ask = gtk::prelude::GtkWindowExt::focus(self.drawer.window())
                 .map(|w| w.widget_name().to_string())
@@ -1739,10 +1889,30 @@ impl Board {
             return;
         }
         *self.built.borrow_mut() = sig;
+        self.before_rebuild();
+        let focus_w = gtk::prelude::GtkWindowExt::focus(self.drawer.window());
         if self.tab.get() == Tab::Wifi {
             self.stash_wifi_pw_draft();
+            // Typing goes on in the new form. Without the focus its letters
+            // would be the drawer's keys.
+            let typing = self.wifi_pw.borrow().as_ref().is_some_and(|pw| {
+                focus_w
+                    .as_ref()
+                    .is_some_and(|w| w.is_ancestor(pw) || w == pw.upcast_ref::<gtk::Widget>())
+            });
+            if typing && self.wifi_selected.borrow().is_some() {
+                self.wifi_focus_form.set(true);
+            }
         }
-        let focus_w = gtk::prelude::GtkWindowExt::focus(self.drawer.window());
+        let typing_hidden = focus_w
+            .clone()
+            .and_then(|w| w.downcast::<gtk::Text>().ok())
+            .filter(|w| {
+                self.wifi_hidden_form
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(form, _)| w.is_ancestor(form))
+            });
         let had_content_focus = focus_w
             .as_ref()
             .is_some_and(|w| w.is_ancestor(&self.content) || w == &self.content);
@@ -1774,6 +1944,9 @@ impl Board {
             Tab::Checks => self.render_checks(&s),
             Tab::Doctor => self.render_doctor(&s),
             Tab::History => self.render_history(&s),
+        }
+        if let Some(t) = typing_hidden.filter(|t| t.is_ancestor(&self.content)) {
+            t.grab_focus_without_selecting();
         }
         let now_in_editable =
             gtk::prelude::GtkWindowExt::focus(self.drawer.window()).is_some_and(|w| {
@@ -1832,6 +2005,13 @@ impl Board {
             sub.push_str(&format!(" \u{b7} {server}"));
         }
         self.header.set_sub(&sub);
+        self.render_footer(s);
+    }
+
+    fn render_footer(&self, s: &Snapshot) {
+        if self.prompting.get() {
+            return;
+        }
         // Wrapping key-cap pairs tailored to the active tab and form state.
         let wifi_form = self.tab.get() == Tab::Wifi
             && (self.wifi_hidden_open.get() || self.wifi_selected.borrow().is_some());
@@ -1982,6 +2162,13 @@ impl Board {
             if !d.settled(&name) {
                 return;
             }
+            let key = match &act {
+                Act::Send(Request::Reconnect { profile: Some(p) }) if confirm => Some(p.as_str()),
+                _ => None,
+            };
+            if d.cancels_first_press(key) {
+                return;
+            }
             match &act {
                 // A double click is one press.
                 Act::Send(Request::Reconnect { profile: Some(p) })
@@ -2021,7 +2208,8 @@ impl Board {
         let confirm = confirm.map(|(k, p)| (k.to_string(), p.to_string()));
         w.connect_clicked(move |_| {
             let Some(d) = me.upgrade() else { return };
-            if !d.settled(&name) {
+            if !d.settled(&name) || d.cancels_first_press(confirm.as_ref().map(|(k, _)| k.as_str()))
+            {
                 return;
             }
             if let Some((ck, cp)) = &confirm
@@ -2029,6 +2217,8 @@ impl Board {
             {
                 return;
             }
+            // The second of two quick clicks does not ask twice.
+            d.since.borrow_mut().insert(name.clone(), Instant::now());
             d.send(req.clone());
         });
         w
@@ -2848,6 +3038,9 @@ fn signature(s: &Snapshot, tab: Tab) -> String {
             l.counters.rx_errors = u64::from(c.rx_errors + c.tx_errors > 0);
             l.counters.rx_dropped_per_min = u64::from(c.rx_dropped_per_min > 0);
         }
+    }
+    // Probe timings only need to trigger rebuilds on Checks.
+    if tab != Tab::Checks {
         if let Some(lan) = &mut s.network.lan {
             lan.at = 0.0;
             lan.portal_ms = None;
