@@ -430,10 +430,12 @@ pub fn refresh_network(d: &Shared) {
 pub fn refresh_network(_d: &Shared) {}
 
 pub fn run_lan_check(d: &Shared) {
-    let (lan_probes, peers, portal_url, timeout, start_ctx) = {
-        let st = d.lock();
+    let (look, lan_probes, peers, portal_url, timeout, start_ctx) = {
+        let mut st = d.lock();
+        let look = st.lan_looks.begin();
         let net = st.m.network();
         (
+            look,
             st.m.cfg.network.lan_probes.clone(),
             st.m.cfg.network.peers.clone(),
             st.m.cfg.network.portal_url.clone(),
@@ -492,7 +494,7 @@ pub fn run_lan_check(d: &Shared) {
     };
     let mut st = d.lock();
     // Drop stale results if the active link, gateway, or SSID changed mid-check.
-    if net_ctx(st.m.network()) != start_ctx {
+    if net_ctx(st.m.network()) != start_ctx || !st.lan_looks.end(look) {
         return;
     }
     // A check that failed says nothing of the page there was.

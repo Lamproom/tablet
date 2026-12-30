@@ -67,6 +67,30 @@ pub(crate) struct State {
     desktop: BTreeMap<String, String>,
     /// Full captive-portal redirect URL kept privately inside the daemon.
     pub(crate) portal_url: Option<String>,
+    pub(crate) lan_looks: Looks,
+    doctor_looks: Looks,
+}
+
+/// Looks at one thing that may overlap (a timer's, and one you asked for): an
+/// older one that ends later has nothing to say any more.
+#[derive(Default)]
+pub(crate) struct Looks {
+    begun: u64,
+    ended: u64,
+}
+
+impl Looks {
+    pub(crate) fn begin(&mut self) -> u64 {
+        self.begun += 1;
+        self.begun
+    }
+
+    /// Whether what this one saw is the latest there is.
+    pub(crate) fn end(&mut self, id: u64) -> bool {
+        let latest = id > self.ended;
+        self.ended = self.ended.max(id);
+        latest
+    }
 }
 
 /// A `session-start` under way.
@@ -962,9 +986,15 @@ fn checker(d: Shared) {
 
 /// Runs the doctor and records what it found.
 fn examine(d: &Shared) {
-    let cfg = d.lock().m.cfg.doctor.clone();
+    let (cfg, look) = {
+        let mut st = d.lock();
+        (st.m.cfg.doctor.clone(), st.doctor_looks.begin())
+    };
     let found = d.driver.examine(&cfg, now());
     let mut st = d.lock();
+    if !st.doctor_looks.end(look) {
+        return;
+    }
     let effect = st.m.set_doctor(found);
     carry_out(d, &mut st, effect.into_iter().collect());
     refresh(d, &mut st);
@@ -2246,6 +2276,8 @@ pub fn run() -> Result<i32> {
             checks: 0,
             desktop: BTreeMap::new(),
             portal_url: None,
+            lan_looks: Looks::default(),
+            doctor_looks: Looks::default(),
         }),
         cv: Condvar::new(),
         driver,
@@ -2404,6 +2436,8 @@ mod tests {
             checks: 0,
             desktop: BTreeMap::new(),
             portal_url: None,
+            lan_looks: Looks::default(),
+            doctor_looks: Looks::default(),
         }
     }
 
