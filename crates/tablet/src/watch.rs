@@ -26,6 +26,19 @@ fn finished(kind: &EventKind, link: bool) -> bool {
     }
 }
 
+/// Where a link leads, also while nothing is there.
+fn leads_to(file: &Path) -> Option<std::path::PathBuf> {
+    let mut at = file.to_path_buf();
+    // Links may go round.
+    for _ in 0..16 {
+        match std::fs::read_link(&at) {
+            Ok(t) => at = at.parent()?.join(t),
+            Err(_) => break,
+        }
+    }
+    (at != file).then_some(at)
+}
+
 /// Calls `changed` whenever `file` is written, created, replaced or removed,
 /// and once each time the watch on its directory starts (the file may have
 /// changed while nothing watched it). A link's target is watched as well:
@@ -48,8 +61,17 @@ pub fn watch_file(file: &Path, changed: impl Fn()) {
             }
             let target = || std::fs::canonicalize(file).ok();
             let seen = target();
-            let real = seen.clone().filter(|t| t.parent() != Some(dir));
-            if let Some(d) = real.as_deref().and_then(Path::parent) {
+            let real = seen
+                .clone()
+                .or_else(|| leads_to(file))
+                .filter(|t| t.parent() != Some(dir));
+            // Its directory, or the nearest there is until that comes back.
+            let near = || {
+                let mut up = real.as_deref()?.ancestors().skip(1);
+                up.find(|d| d.is_dir()).map(Path::to_path_buf)
+            };
+            let far = near();
+            if let Some(d) = &far {
                 // Not being able to only means a restart picks it up.
                 let _ = w.watch(d, RecursiveMode::NonRecursive);
             }
@@ -68,13 +90,14 @@ pub fn watch_file(file: &Path, changed: impl Fn()) {
                         break;
                     }
                 }
-                // The watched directory itself went away. There may be another
+                // A watched directory itself went away. There may be another
                 // in its place by now, which this watch is not on.
                 let moved = matches!(
                     ev.kind,
                     EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
                 );
-                if !dir.is_dir() || moved && ev.paths.iter().any(|p| p == dir) {
+                let watched = |p: &std::path::PathBuf| p == dir || Some(p) == far.as_ref();
+                if !dir.is_dir() || near() != far || moved && ev.paths.iter().any(watched) {
                     break;
                 }
             }
@@ -158,6 +181,45 @@ mod tests {
         while rx.recv_timeout(Duration::from_secs(1)).is_ok() {}
         std::fs::write(&file, "x = 3\n").unwrap();
         assert!(next(&rx), "an edit in the new directory");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_whose_directory_went_and_came_back_is_watched() {
+        let root = std::env::temp_dir().join(format!("tablet-watch-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, repo) = (root.join("tablet"), root.join("dots/tablet"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("config.toml"), "x = 1\n").unwrap();
+        let file = dir.join("config.toml");
+        std::os::unix::fs::symlink(repo.join("config.toml"), &file).unwrap();
+        let (tx, rx) = mpsc::channel();
+        {
+            let file = file.clone();
+            std::thread::spawn(move || {
+                watch_file(&file, || {
+                    let _ = tx.send(std::fs::read_to_string(&file).unwrap_or_default());
+                })
+            });
+        }
+        let last = |rx: &mpsc::Receiver<String>| {
+            let mut last = None;
+            while let Ok(s) = rx.recv_timeout(Duration::from_secs(1)) {
+                last = Some(s);
+            }
+            last
+        };
+        assert_eq!(last(&rx).as_deref(), Some("x = 1\n"));
+        // A checkout of a branch without it, and back.
+        std::fs::remove_dir_all(root.join("dots/tablet")).unwrap();
+        assert_eq!(last(&rx).as_deref(), Some(""));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("config.toml"), "x = 2\n").unwrap();
+        assert_eq!(last(&rx).as_deref(), Some("x = 2\n"), "back again");
+        std::fs::write(repo.join("config.toml"), "x = 3\n").unwrap();
+        assert_eq!(last(&rx).as_deref(), Some("x = 3\n"), "edited after");
         let _ = std::fs::remove_dir_all(&root);
     }
 
