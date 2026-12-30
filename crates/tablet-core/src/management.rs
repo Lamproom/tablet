@@ -285,6 +285,7 @@ impl Live {
             owner: None,
             profile: None,
             foreign: false,
+            remotes: vec![],
         }
     }
 }

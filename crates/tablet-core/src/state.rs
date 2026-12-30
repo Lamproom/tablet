@@ -4054,4 +4054,22 @@ ovpn = "/home/user/beta.ovpn"
         assert!(!p.usable, "nothing answered at all: {:?}", p.health);
         assert!(p.blocked.is_some());
     }
+
+    #[test]
+    fn a_message_about_another_remote_names_no_server() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        m.refresh(0.0);
+        begin(&mut m, 1.0);
+        m.refresh(1.0);
+        let mut s = session("/s/1", minor::CONN_FAILED, 0.0);
+        s.server = "vpn.example.com".into();
+        s.remotes = vec!["vpn.example.com".into(), "vpn2.example.com".into()];
+        s.status.message = "Cannot resolve vpn2.example.com:1194".into();
+        sessions(&mut m, vec![s], 2.0);
+        let e = format!("{:?}", m.refresh(2.0));
+        assert_eq!(phase(&m), Phase::Failed);
+        assert!(e.contains("Cannot resolve"), "{e}");
+        assert!(!e.contains("vpn2.example.com"), "{e}");
+    }
 }

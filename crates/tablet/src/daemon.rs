@@ -421,6 +421,13 @@ fn claimed(d: &Shared, mut s: tablet_core::openvpn::Session) -> tablet_core::ope
     // Another user's session is not one of these, whatever it is called.
     s.foreign = !s.owner.is_none_or(|o| Some(o) == uid());
     s.profile = cfg.claim(&s.config_name).filter(|_| !s.foreign);
+    s.remotes = s
+        .profile
+        .as_ref()
+        .and_then(|n| cfg.profile(n))
+        .filter(|p| !p.is_wg())
+        .map(|p| remotes(&p.ovpn_path()))
+        .unwrap_or_default();
     s
 }
 

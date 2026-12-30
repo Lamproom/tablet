@@ -384,6 +384,10 @@ pub struct Session {
     /// Another user's: no profile claims it, whatever it is called.
     #[serde(skip)]
     pub foreign: bool,
+    /// The servers its profile names. A message may be about any of them,
+    /// not only the one it is connected to.
+    #[serde(skip)]
+    pub remotes: Vec<String>,
 }
 
 impl Session {
@@ -437,6 +441,7 @@ impl Session {
             owner: p.get("owner").and_then(Value::as_u64).map(|o| o as u32),
             profile: None,
             foreign: false,
+            remotes: vec![],
         }
     }
 
@@ -461,10 +466,9 @@ impl Session {
     pub fn nameless(&self) -> Session {
         let mut s = self.clone();
         let host = self.transport.as_ref().map(|t| t.1.as_str());
-        s.status.message = crate::text::hide_servers(
-            &self.status.message,
-            &[&self.server, host.unwrap_or_default()],
-        );
+        let mut names = vec![self.server.as_str(), host.unwrap_or_default()];
+        names.extend(self.remotes.iter().map(String::as_str));
+        s.status.message = crate::text::hide_servers(&self.status.message, &names);
         s
     }
 
