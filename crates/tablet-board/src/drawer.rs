@@ -617,7 +617,6 @@ impl Board {
                 d.tick();
             }
         });
-        // What one open was about is forgotten when it closes.
         // The notice comes and goes above everything, and moves it.
         for prop in ["visible", "label"] {
             let w = Rc::downgrade(self);
@@ -629,6 +628,13 @@ impl Board {
                     }
                 });
         }
+        let w = Rc::downgrade(self);
+        self.drawer.on_hidden(move || {
+            if let Some(d) = w.upgrade() {
+                d.forget_content();
+            }
+        });
+        // What one open was about is forgotten when it closes.
         let w = Rc::downgrade(self);
         self.drawer.on_close(move |_| {
             if let Some(d) = w.upgrade() {
@@ -664,6 +670,16 @@ impl Board {
                 d.why_pending.set(false);
             }
         });
+    }
+
+    /// Nothing typed (a passphrase) stays behind a hidden drawer.
+    fn forget_content(&self) {
+        self.tickers.borrow_mut().clear();
+        self.areas.borrow_mut().clear();
+        // The window would keep the focused field, and its text, alive.
+        gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
+        clear(&self.content);
+        self.built.borrow_mut().clear();
     }
 
     pub fn drawer(&self) -> &Rc<Drawer> {
