@@ -163,6 +163,8 @@ pub struct Model {
     /// The last scan did not work (or there was none yet): nobody knows
     /// which sessions there are.
     unscanned: bool,
+    /// The kernel told of the WireGuard links there are.
+    linked: bool,
     tracks: BTreeMap<String, Track>,
     asks: Vec<Ask>,
     next_ask: u64,
@@ -492,7 +494,8 @@ impl Model {
 
     /// A whole scan, or `None` when the session manager is not running. A
     /// session that is listed but could not be read keeps what was last
-    /// known of it; only one that is no longer listed is gone.
+    /// known of it; only one that is no longer listed is gone. Says nothing
+    /// of WireGuard's links: those are [`Model::wireguard`]'s.
     pub fn scan(&mut self, read: u64, scan: Option<Scan>, now: f64) {
         if read <= self.scanned {
             return;
@@ -505,7 +508,8 @@ impl Model {
             .sessions
             .keys()
             // One that a newer read told of may have come after this scan.
-            .filter(|p| !scan.listed.contains(p) && self.read_at.get(*p) < Some(&read))
+            .filter(|p| !p.starts_with("wg:") && !scan.listed.contains(p))
+            .filter(|p| self.read_at.get(*p) < Some(&read))
             .cloned()
             .collect();
         for p in gone {
@@ -517,9 +521,10 @@ impl Model {
         self.unread = scan.listed.iter().any(|p| !self.sessions.contains_key(p));
     }
 
-    /// The WireGuard links as they are, when openvpn3's sessions could not
-    /// be read: those come from the kernel, and nobody else speaks for them.
+    /// The WireGuard links as they are, whatever openvpn3 says or does not
+    /// say: those come from the kernel, and nobody else speaks for them.
     pub fn wireguard(&mut self, read: u64, links: Vec<Session>, now: f64) {
+        self.linked = true;
         let gone: Vec<String> = self
             .sessions
             .keys()
@@ -1008,6 +1013,11 @@ impl Model {
                 // What a cancelled start left behind is ended, not shown: no
                 // later start begins until none can turn up any more, so it
                 // is never that one's.
+                if t.start.is_some() && p.is_wg() {
+                    // A link has one name for every start, so it is the one
+                    // under way that brings it up.
+                    t.strays = None;
+                }
                 if let Some((until, known)) = &mut t.strays {
                     for path in owned.iter().filter(|o| !known.contains(o)) {
                         effects.push(Effect::End(path.clone()));
@@ -1167,7 +1177,7 @@ impl Model {
                 t.start_error = reason.clone();
             }
             // Until something was read, there is nothing to have seen.
-            t.seen |= self.scanned > 0;
+            t.seen |= self.scanned > 0 || (self.linked && p.is_wg());
             t.reason = reason.clone();
 
             let busy = if t.stopping.is_some() && session.is_some() {
@@ -3409,6 +3419,10 @@ ovpn = "/home/user/beta.ovpn"
         assert_eq!(m.snap.word, "");
     }
 
+    fn wg_cfg() -> Config {
+        Config::parse("[[profile]]\nname = \"work\"\nwg = \"wg0\"\n").unwrap()
+    }
+
     fn status_is(m: &mut Model, path: &str, minor: u32) {
         m.status(
             path,
@@ -3497,6 +3511,33 @@ ovpn = "/home/user/beta.ovpn"
     }
 
     #[test]
+    fn a_wireguard_connect_after_a_cancel_comes_up() {
+        // The path of a WireGuard link is the same for every start.
+        let wg = |at: f64| session("wg:wg0", minor::CONN_CONNECTED, at);
+        let mut m = Model::new(wg_cfg(), None, vec![], vec![]);
+        sessions(&mut m, vec![], 0.0);
+        m.refresh(0.0);
+        begin(&mut m, 1.0);
+        m.refresh(1.0);
+        m.stopping("work", 2.0);
+        m.refresh(2.0);
+        let id = begin(&mut m, 3.0);
+        m.refresh(3.0);
+        sessions(&mut m, vec![wg(0.0)], 4.0);
+        let e = m.refresh(4.0);
+        assert!(
+            !e.iter().any(|x| matches!(x, Effect::End(_))),
+            "ends the link that was just asked for: {e:?}"
+        );
+        assert!(!m.starting("work", id));
+        for t in [10.0, 60.0, 300.0] {
+            sessions(&mut m, vec![wg(0.0)], t);
+            m.refresh(t);
+            assert_eq!(phase(&m), Phase::Held, "at {t}");
+        }
+    }
+
+    #[test]
     fn a_dismissed_profile_still_has_a_history() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
         let dead = session("/s/1", minor::CONN_AUTH_FAILED, 0.0);
@@ -3546,6 +3587,41 @@ ovpn = "/home/user/beta.ovpn"
             })
             .collect();
         assert!(lines.is_empty(), "{} lines in 50 s", lines.len());
+    }
+
+    #[test]
+    fn wireguard_has_a_history_when_openvpn3_cannot_be_read() {
+        let mut m = Model::new(wg_cfg(), None, vec![], vec![]);
+        let r = m.begin_read();
+        m.scan_failed();
+        m.wireguard(r, vec![session("wg:wg0", minor::CONN_CONNECTED, 0.0)], 0.0);
+        m.refresh(0.0);
+        m.refresh(5.0);
+        assert_eq!(phase(&m), Phase::Held);
+        let r = m.begin_read();
+        m.wireguard(r, vec![], 10.0);
+        let e = m.refresh(10.0);
+        assert_eq!(phase(&m), Phase::Dropped);
+        assert_eq!(whats(&e), vec!["dropped"]);
+        assert_eq!(notified(&e), vec!["work dropped"]);
+    }
+
+    #[test]
+    fn a_wireguard_link_is_not_openvpn3s_manager() {
+        // What the daemon's rescan hands in with no session manager and a
+        // WireGuard link up.
+        let mut m = Model::new(wg_cfg(), None, vec![], vec![]);
+        let r = m.begin_read();
+        m.scan(r, None, 0.0);
+        m.wireguard(r, vec![session("wg:wg0", minor::CONN_CONNECTED, 0.0)], 0.0);
+        m.refresh(0.0);
+        assert_eq!(phase(&m), Phase::Held);
+        assert!(!m.snap.openvpn3);
+        let r = m.begin_read();
+        m.scan(r, None, 5.0);
+        m.wireguard(r, vec![session("wg:wg0", minor::CONN_CONNECTED, 0.0)], 5.0);
+        m.refresh(5.0);
+        assert_eq!(phase(&m), Phase::Held);
     }
 
     #[test]

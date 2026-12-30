@@ -442,24 +442,15 @@ fn rescan(d: &Shared) {
     let read = d.lock().m.begin_read();
     match d.driver.sessions() {
         Ok(scan) => {
-            let mut scan = scan.map(|mut x| {
+            let scan = scan.map(|mut x| {
                 x.sessions = x.sessions.into_iter().map(|s| claimed(d, s)).collect();
                 x
             });
-            let (cfg, links) = {
-                let st = d.lock();
-                (st.m.cfg.clone(), st.m.network().links.clone())
-            };
-            let wg = crate::daemon_net::fold_wireguard(&cfg, &links);
-            if !wg.is_empty() {
-                let target = scan.get_or_insert_with(tablet_core::openvpn::Scan::default);
-                for s in wg {
-                    target.listed.push(s.path.clone());
-                    target.sessions.push(s);
-                }
-            }
             let mut st = d.lock();
             st.m.scan(read, scan, mono());
+            // The kernel's links are no sign of a session manager.
+            let wg = crate::daemon_net::fold_wireguard(&st.m.cfg, &st.m.network().links);
+            st.m.wireguard(read, wg, mono());
             refresh(d, &mut st);
         }
         // Says nothing about which sessions exist: keep what is known, and
@@ -1119,16 +1110,26 @@ fn launch_wg(d: &Shared, profile: &str, wg: &str, only_if_off: bool) -> Result<(
         crate::daemon_net::refresh_network(d);
         rescan(d);
     };
-    let (id, had) = {
+    let id = {
         let mut st = d.lock();
-        let had = !st.m.paths_of(profile).is_empty();
         let id = match st.m.begin_start(profile, only_if_off, mono()) {
             Ok(id) => id,
             Err(Phase::Held) => return Err(anyhow!("{profile} is already connected")),
             Err(_) => return Err(anyhow!("{profile} is already connecting")),
         };
         refresh(d, &mut st);
-        (id, had)
+        id
+    };
+    // One at a time: the next connect waits until a cancelled one is taken
+    // down again, or it would find the link there, and then lose it.
+    static LAUNCH: Mutex<()> = Mutex::new(());
+    let _turn = LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    let had = {
+        let st = d.lock();
+        if st.m.cancelled(profile, id) {
+            return Err(anyhow!("connecting {profile} was cancelled"));
+        }
+        !st.m.paths_of(profile).is_empty()
     };
     if had {
         if let Err(e) = wireguard::down(wg) {
