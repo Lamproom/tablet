@@ -1968,8 +1968,9 @@ impl Board {
         *self.built.borrow_mut() = sig;
         self.before_rebuild();
         let focus_w = gtk::prelude::GtkWindowExt::focus(self.drawer.window());
+        // Also on the way to another tab: the form is still open after it.
+        self.stash_wifi_pw_draft();
         if self.tab.get() == Tab::Wifi {
-            self.stash_wifi_pw_draft();
             // Typing goes on in the new form. Without the focus its letters
             // would be the drawer's keys.
             let typing = self.wifi_pw.borrow().as_ref().is_some_and(|pw| {
