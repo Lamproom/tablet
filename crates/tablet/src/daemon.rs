@@ -1178,8 +1178,9 @@ fn launch_wg(d: &Shared, profile: &str, wg: &str, only_if_off: bool) -> Result<(
     };
     // One at a time: the next connect waits until a cancelled one is taken
     // down again, or it would find the link there, and then lose it.
-    static LAUNCH: Mutex<()> = Mutex::new(());
-    let _turn = LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    static LAUNCH: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let launch = lock(&LAUNCH).entry(profile.into()).or_default().clone();
+    let _turn = lock(&launch);
     let had = {
         let mut st = d.lock();
         if st.m.cancelled(profile, id) {
