@@ -580,6 +580,7 @@ const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_OPERSTATE: u16 = 16;
 const IFLA_CARRIER: u16 = 33;
+const IFLA_STATS64: u16 = 23;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_INFO_KIND: u16 = 1;
 
@@ -686,6 +687,28 @@ pub struct NlLink {
     pub admin_up: bool,
     pub carrier: bool,
     pub info_kind: Option<String>,
+    /// All but `rx_dropped_per_min`.
+    pub counters: LinkCounters,
+}
+
+/// `struct rtnl_link_stats64`, as far as it is shown.
+fn counters(val: &[u8]) -> LinkCounters {
+    let n = |i: usize| {
+        val.get(i * 8..i * 8 + 8)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, u64::from_ne_bytes)
+    };
+    LinkCounters {
+        rx_packets: n(0),
+        tx_packets: n(1),
+        rx_bytes: n(2),
+        tx_bytes: n(3),
+        rx_errors: n(4),
+        tx_errors: n(5),
+        rx_dropped: n(6),
+        tx_dropped: n(7),
+        rx_dropped_per_min: 0,
+    }
 }
 
 /// Decode `RTM_NEWLINK` messages from a raw `NETLINK_ROUTE` buffer.
@@ -709,6 +732,7 @@ pub fn parse_nl_links(buf: &[u8]) -> Vec<NlLink> {
         let mut oper = OperState::Unknown;
         let mut carrier = (flags & 0x40) != 0; // IFF_RUNNING fallback
         let mut info_kind = None;
+        let mut stats = LinkCounters::default();
         for (attr, val) in iter_rtattr(&payload[16..]) {
             match attr {
                 IFLA_IFNAME => name = cstr(val),
@@ -727,6 +751,7 @@ pub fn parse_nl_links(buf: &[u8]) -> Vec<NlLink> {
                     };
                 }
                 IFLA_CARRIER if !val.is_empty() => carrier = val[0] != 0,
+                IFLA_STATS64 => stats = counters(val),
                 IFLA_LINKINFO => {
                     for (sub, sval) in iter_rtattr(val) {
                         if sub == IFLA_INFO_KIND {
@@ -751,6 +776,7 @@ pub fn parse_nl_links(buf: &[u8]) -> Vec<NlLink> {
                 oper,
                 carrier,
                 info_kind,
+                counters: stats,
             });
         }
     }

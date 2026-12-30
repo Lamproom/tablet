@@ -9,9 +9,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tablet_core::network::{
-    LinkCounters, LinkKind, LinkView, NlAddr, NlLink, NlRoute, OperState, RouteEntry,
-    classify_link, format_route_dst, parse_nl_addrs, parse_nl_links, parse_nl_routes,
-    route_scope_name,
+    LinkCounters, LinkKind, LinkView, NlAddr, NlLink, NlRoute, RouteEntry, classify_link,
+    format_route_dst, parse_nl_addrs, parse_nl_links, parse_nl_routes, route_scope_name,
 };
 
 const RTM_GETLINK: u16 = 18;
@@ -284,16 +283,12 @@ impl NetlinkSampler {
                 continue;
             }
             let base = Path::new("/sys/class/net").join(&l.name);
-            let is_wireless = base.join("wireless").exists() || base.join("phy80211").exists();
-            let devtype = read_uevent_devtype(&base).or(l.info_kind.clone());
+            let hardware = l.info_kind.is_none();
+            let is_wireless =
+                hardware && (base.join("wireless").exists() || base.join("phy80211").exists());
+            let devtype = l.info_kind.clone().or_else(|| read_uevent_devtype(&base));
             let kind = classify_link(&l.name, l.arphrd, devtype.as_deref(), is_wireless);
-            let oper = read_trim(&base.join("operstate"))
-                .map(|s| OperState::parse_sysfs(&s))
-                .unwrap_or(l.oper);
-            let carrier = read_trim(&base.join("carrier"))
-                .map(|s| s == "1")
-                .unwrap_or(l.carrier);
-            let mtu = read_u32_file(&base.join("mtu")).unwrap_or(l.mtu);
+            let carrier = l.carrier;
             let speed_mbps = if kind == LinkKind::Ethernet && carrier {
                 read_i32_file(&base.join("speed"))
                     .filter(|&v| v > 0 && v < 1_000_000)
@@ -311,18 +306,14 @@ impl NetlinkSampler {
             } else {
                 None
             };
-            let driver = read_driver_name(&base);
-            let rx_dropped = read_u64_file(&base.join("statistics/rx_dropped"));
+            let driver = if hardware {
+                read_driver_name(&base)
+            } else {
+                None
+            };
             let counters = LinkCounters {
-                rx_bytes: read_u64_file(&base.join("statistics/rx_bytes")),
-                tx_bytes: read_u64_file(&base.join("statistics/tx_bytes")),
-                rx_packets: read_u64_file(&base.join("statistics/rx_packets")),
-                tx_packets: read_u64_file(&base.join("statistics/tx_packets")),
-                rx_errors: read_u64_file(&base.join("statistics/rx_errors")),
-                tx_errors: read_u64_file(&base.join("statistics/tx_errors")),
-                rx_dropped,
-                tx_dropped: read_u64_file(&base.join("statistics/tx_dropped")),
-                rx_dropped_per_min: drops.per_min(&l.name, rx_dropped, now),
+                rx_dropped_per_min: drops.per_min(&l.name, l.counters.rx_dropped, now),
+                ..l.counters
             };
             let metric = routes
                 .iter()
@@ -337,11 +328,11 @@ impl NetlinkSampler {
                 ifindex: l.ifindex,
                 name: l.name,
                 kind,
-                oper,
+                oper: l.oper,
                 admin_up: (l.flags & 0x1) != 0,
                 carrier,
                 addrs,
-                mtu,
+                mtu: l.mtu,
                 speed_mbps,
                 max_speed_mbps,
                 duplex,
@@ -462,16 +453,6 @@ fn read_trim(path: &Path) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-fn read_u64_file(path: &Path) -> u64 {
-    read_trim(path)
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0)
-}
-
-fn read_u32_file(path: &Path) -> Option<u32> {
-    read_trim(path)?.parse::<u32>().ok()
 }
 
 fn read_i32_file(path: &Path) -> Option<i32> {
