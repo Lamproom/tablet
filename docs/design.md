@@ -298,14 +298,15 @@ interface named, or a DNS nobody could look at and no answer by name),
 `good`, `offline` (this machine has no default route besides its tunnels',
 and nothing answered through the tunnel since), `failing` (something that would have gone through the
 tunnel failed, and nothing answered through it; once), `partial` (some
-failed, some answered through it), `bypassed` (what answered did not come
+failed, some answered through it), `bypassed` (what was asked did not go
 through the tunnel's interface, or there is no such interface) or `dns` (the
 link is missing something; also when that is why no probe's name could be
 looked up). A probe that answers around the tunnel says nothing for it, and
 one that fails around it nothing against it. A tunnel is **usable**, which
 is what `need` waits for, when it is held and its check says it works: not
 `failing` or `offline`, with an interface, with an answer when its DNS is
-missing something, and checked at all when it has probes. Reconnecting and a
+missing something or its probes went around it, and checked at all when it has
+probes. Reconnecting and a
 resume from suspend put a tunnel back to `unchecked`, and so do a change
 of its probes and a network that comes back: what was checked before the
 outage proves nothing after it, a check that was still running included.

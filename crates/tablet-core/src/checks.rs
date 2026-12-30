@@ -593,6 +593,11 @@ impl Health {
             Health::Partial => Some(format!("{} did not answer", list(&|p| !p.ok))),
             Health::Bypassed => Some(match &r.no_device {
                 Some(d) => format!("there is no interface {d} for anything to go through"),
+                None if !r.probes.iter().any(|p| p.ok) => format!(
+                    "{} did not answer, and not through {} either",
+                    list(&|p| !p.ok),
+                    r.device
+                ),
                 None => format!(
                     "{} answered, but not through {}",
                     list(&|p| p.bypasses(&r.device)),

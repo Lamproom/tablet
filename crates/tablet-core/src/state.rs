@@ -92,6 +92,8 @@ struct Track {
     phase: Phase,
     /// Unix seconds.
     since: f64,
+    /// Goes up with every change of phase.
+    turn: u64,
     reason: Option<String>,
     /// The session it last had.
     path: Option<String>,
@@ -236,8 +238,11 @@ impl Model {
             if matches!(t.phase, Phase::Held | Phase::Stale) {
                 t.epoch += 1;
                 t.unusable = 0;
-                if t.phase == Phase::Held && !offline {
-                    t.checks = None;
+                if t.phase == Phase::Held {
+                    t.fails = 0;
+                    if !offline {
+                        t.checks = None;
+                    }
                 }
                 self.pending_effects.push(Effect::Check(name.clone()));
             }
@@ -452,9 +457,18 @@ impl Model {
                     .profile(&p.name)
                     .is_some_and(|old| old.probes != p.probes)
             {
-                t.fails = 0;
-                t.checks = None;
                 t.epoch += 1;
+                // Nothing answered yet, so it is stale until a check says
+                // otherwise; the edit asks for one.
+                let stale = t.phase == Phase::Stale && t.fails >= 2;
+                if !stale || p.probes.is_empty() {
+                    t.fails = 0;
+                    t.checks = None;
+                    if stale {
+                        // Nothing is left to ask, which is no recovery.
+                        t.phase = Phase::Held;
+                    }
+                }
             }
         }
         self.cfg = cfg;
@@ -837,7 +851,7 @@ impl Model {
             // Not the tunnel's fault, and no proof of it either.
             Health::Offline => {}
             Health::Dns if !r.probes.is_empty() && !r.answered() => {}
-            Health::Unchecked if !r.probes.is_empty() && !r.answered() => {}
+            Health::Unchecked | Health::Bypassed if !r.probes.is_empty() && !r.answered() => {}
             _ => t.fails = 0,
         }
         // Failing twice makes it stale, which says enough by itself.
@@ -849,11 +863,15 @@ impl Model {
         t.checks = Some(r);
     }
 
-    /// What the last check said may no longer hold (the machine slept).
+    /// What the last check said may no longer hold (the machine slept), and
+    /// neither does what one that is still running will say.
     pub fn unchecked(&mut self, profile: &str) {
         if let Some(t) = self.tracks.get_mut(profile)
             && t.phase == Phase::Held
         {
+            t.epoch += 1;
+            t.fails = 0;
+            t.unusable = 0;
             t.checks = None;
         }
     }
@@ -970,6 +988,14 @@ impl Model {
     pub fn refresh(&mut self, now: f64) -> Vec<Effect> {
         let mut effects = std::mem::take(&mut self.pending_effects);
         let wall = now + self.offset;
+        // One noted before the clock was set (a resume) began by now at most.
+        for since in self
+            .link_down_since
+            .iter_mut()
+            .chain(self.degraded_since.iter_mut().map(|d| &mut d.2))
+        {
+            *since = since.min(now);
+        }
         if let Some(since) = self.link_down_since
             && !self.link_down_notified
             && now - since >= NOTICE_SETTLE_SECS
@@ -1137,10 +1163,14 @@ impl Model {
                 t.stopping = None;
             }
 
+            let fresh = !matches!(t.phase, Phase::Held | Phase::Stale);
             if phase != t.phase {
-                // One that would not go never went: no news.
+                // One that would not go never went: no news. Nor is a server
+                // that is no longer waited for because the network went.
+                let gave_up = t.phase == Phase::Stale && phase == Phase::Held && self.offline;
                 if t.seen
                     && !back
+                    && !gave_up
                     && let Some(e) = history_for(&p.name, t.phase, phase, reason.as_deref(), wall)
                 {
                     if self.cfg.network.notify && matches!(phase, Phase::Dropped | Phase::Stale) {
@@ -1167,11 +1197,13 @@ impl Model {
                     effects.push(Effect::History(e.clone()));
                     self.history.push(e);
                 }
-                if phase == Phase::Held && t.phase != Phase::Stale {
-                    effects.push(Effect::Check(p.name.clone()));
-                }
                 t.phase = phase;
                 t.since = wall;
+                t.turn += 1;
+            }
+            // Another session, also when the one before it was up.
+            if phase == Phase::Held && (replaced || fresh) {
+                effects.push(Effect::Check(p.name.clone()));
             }
             if phase == Phase::Failed && t.start.take().is_some() {
                 t.start_error = reason.clone();
@@ -1325,6 +1357,7 @@ fn works(r: &Report) -> bool {
         Health::Failing | Health::Offline => false,
         Health::Unchecked => true,
         _ if r.no_device.is_some() => false,
+        Health::Bypassed => r.probes.iter().any(|p| p.ok),
         Health::Dns => r.probes.is_empty() || r.answered(),
         _ => true,
     }
@@ -3489,6 +3522,65 @@ ovpn = "/home/user/beta.ovpn"
     }
 
     #[test]
+    fn a_session_that_replaces_a_held_one_is_checked() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        checked(&mut m, "/s/1", report(true));
+        m.refresh(1.0);
+        assert_eq!(m.snap.lamp, "held");
+        // A second one, started by hand, connects beside it.
+        sessions(
+            &mut m,
+            vec![
+                session("/s/1", minor::CONN_CONNECTED, 0.0),
+                session("/s/2", minor::CONN_CONNECTED, 5.0),
+            ],
+            6.0,
+        );
+        let e = m.refresh(6.0);
+        assert_eq!(m.snap.lamp, "unchecked");
+        assert!(!m.snap.profiles[0].usable);
+        assert!(e.contains(&Effect::Check("work".into())), "{e:?}");
+    }
+
+    #[test]
+    fn a_check_from_before_a_suspend_proves_nothing() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        let of = m.checking("work");
+        // Asleep in the middle of it; the daemon says so on resume.
+        m.unchecked("work");
+        m.refresh(1.0);
+        m.checked("work", &of, report(true));
+        m.refresh(2.0);
+        assert_eq!(m.snap.lamp, "unchecked", "nothing was checked since");
+    }
+
+    #[test]
+    fn a_failure_from_before_an_outage_does_not_count_after_it() {
+        for how in ["outage", "suspend"] {
+            let mut m = Model::new(cfg(), None, vec![], vec![]);
+            connected(&mut m, "/s/1");
+            // The network is going, and nobody knows yet.
+            checked(&mut m, "/s/1", report(false));
+            m.refresh(1.0);
+            assert_eq!(m.fails("work"), 1);
+            if how == "outage" {
+                m.set_offline(true);
+                m.refresh(2.0);
+                m.set_offline(false);
+            } else {
+                m.unchecked("work");
+            }
+            m.refresh(60.0);
+            // Wi-Fi is back and the tunnel is a moment behind.
+            checked(&mut m, "/s/1", report(false));
+            m.refresh(64.0);
+            assert_eq!(phase(&m), Phase::Held, "{how}: one bad check since");
+        }
+    }
+
+    #[test]
     fn red_is_written_once() {
         let mut m = Model::new(cfg(), None, vec![], vec![]);
         connected(&mut m, "/s/1");
@@ -3590,6 +3682,69 @@ ovpn = "/home/user/beta.ovpn"
     }
 
     #[test]
+    fn recovered_means_something_answered() {
+        // Its probes changed.
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        checked(&mut m, "/s/1", report(false));
+        checked(&mut m, "/s/1", report(false));
+        m.refresh(1.0);
+        assert_eq!(phase(&m), Phase::Stale);
+        let mut c = cfg();
+        c.profiles[0].probes = vec!["nexus.corp.example.com".into()];
+        let claims = [("/home/user/work.ovpn".to_string(), Some("work".to_string()))];
+        m.reload(c, &claims.into_iter().collect());
+        let e = m.refresh(2.0);
+        assert!(
+            !whats(&e).contains(&"recovered".to_string()),
+            "a config edit"
+        );
+        assert_eq!(phase(&m), Phase::Stale);
+        assert!(!m.snap.profiles[0].reason.as_ref().unwrap().contains(" 0 "));
+        checked(&mut m, "/s/1", report(true));
+        assert_eq!(whats(&m.refresh(3.0)), vec!["recovered"]);
+        // Nothing left to answer.
+        checked(&mut m, "/s/1", report(false));
+        checked(&mut m, "/s/1", report(false));
+        m.refresh(4.0);
+        assert_eq!(phase(&m), Phase::Stale);
+        let mut c = cfg();
+        c.profiles[0].probes.clear();
+        let claims = [("/home/user/work.ovpn".to_string(), Some("work".to_string()))];
+        m.reload(c, &claims.into_iter().collect());
+        assert_eq!(whats(&m.refresh(5.0)), Vec::<String>::new());
+        assert_eq!(phase(&m), Phase::Held);
+    }
+
+    #[test]
+    fn answers_around_the_tunnel_are_not_a_recovery() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        checked(&mut m, "/s/1", report(false));
+        checked(&mut m, "/s/1", report(false));
+        m.refresh(1.0);
+        assert_eq!(phase(&m), Phase::Stale);
+        // In the office now: the hosts answer over Ethernet.
+        let mut r = report(true);
+        for p in &mut r.probes {
+            p.via = Some("eno1".into());
+        }
+        checked(&mut m, "/s/1", r);
+        let e = m.refresh(2.0);
+        let said: Vec<_> = e
+            .iter()
+            .filter_map(|x| match x {
+                Effect::History(h) => Some(h.detail.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !said.iter().any(|d| d.contains("answers again")),
+            "{said:?}"
+        );
+    }
+
+    #[test]
     fn wireguard_has_a_history_when_openvpn3_cannot_be_read() {
         let mut m = Model::new(wg_cfg(), None, vec![], vec![]);
         let r = m.begin_read();
@@ -3674,6 +3829,26 @@ ovpn = "/home/user/beta.ovpn"
     }
 
     #[test]
+    fn losing_the_network_is_not_a_recovery() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        let mut s = session("/s/1", minor::CONN_CONNECTED, 0.0);
+        s.stats.insert("BYTES_OUT".into(), 1);
+        sessions(&mut m, vec![s.clone()], 0.0);
+        m.refresh(0.0);
+        s.stats.insert("BYTES_OUT".into(), 900);
+        read(&mut m, s, 10.0);
+        m.refresh(101.0);
+        assert_eq!(phase(&m), Phase::Stale);
+        // Out of range: the server went quiet first, then the link went.
+        m.set_offline(true);
+        let e = m.refresh(102.0);
+        assert!(
+            !whats(&e).contains(&"recovered".to_string()),
+            "the network was lost, nothing answered"
+        );
+    }
+
+    #[test]
     fn what_a_portal_calls_itself_is_one_clean_line() {
         use crate::network::{LanCheck, parse_http_portal};
         let mut m = Model::new(cfg(), None, vec![], vec![]);
@@ -3710,5 +3885,23 @@ ovpn = "/home/user/beta.ovpn"
         assert_eq!(m.ack("work", 500.0), Some(vec![]));
         m.refresh(500.0);
         assert_eq!(m.snap.profiles[0].since, 500.0);
+    }
+
+    #[test]
+    fn probes_that_fail_around_the_tunnel_do_not_make_it_usable() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        for t in [1.0, 2.0] {
+            // Its routes are gone: the hosts are tried over Ethernet.
+            let mut r = report(false);
+            for p in &mut r.probes {
+                p.via = Some("eno1".into());
+            }
+            checked(&mut m, "/s/1", r);
+            m.refresh(t);
+        }
+        let p = &m.snap.profiles[0];
+        assert!(!p.usable, "nothing answered at all: {:?}", p.health);
+        assert!(p.blocked.is_some());
     }
 }
