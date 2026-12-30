@@ -404,8 +404,9 @@ pub struct PortalCheckResult {
     pub url: Option<String>,
 }
 
-/// Interpret an HTTP/1.x response from a captive portal probe endpoint.
-pub fn parse_http_portal(response: &str) -> PortalCheckResult {
+/// Interpret an HTTP/1.x response from a captive portal probe endpoint,
+/// which was asked for at `asked`.
+pub fn parse_http_portal(response: &str, asked: &str) -> PortalCheckResult {
     let mut lines = response.lines();
     let Some(status_line) = lines.next() else {
         return PortalCheckResult {
@@ -433,15 +434,36 @@ pub fn parse_http_portal(response: &str) -> PortalCheckResult {
                     .eq_ignore_ascii_case("location")
                     .then(|| v.trim().to_string())
             })
-            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
-        let portal_host = location
-            .as_deref()
-            .map(crate::route::host_of)
+            .unwrap_or_default();
+        let whole = location.starts_with("http://") || location.starts_with("https://");
+        let portal_host = whole
+            .then(|| crate::route::host_of(&location))
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| "captive portal".into());
+        let url = if whole {
+            Some(location)
+        } else if location.starts_with("//") {
+            Some(format!("http:{location}"))
+        } else if location.starts_with('/') {
+            // A page of the portal's, which answers for the host asked.
+            let rest = asked.strip_prefix("http://").unwrap_or(asked);
+            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            (!host.is_empty()).then(|| format!("http://{host}{location}"))
+        } else {
+            None
+        };
         return PortalCheckResult {
             state: PortalState::Captive { portal_host },
-            url: location,
+            url,
+        };
+    }
+    if code == 511 {
+        // "Network Authentication Required": the answer has the sign-in.
+        return PortalCheckResult {
+            state: PortalState::Captive {
+                portal_host: "captive portal".into(),
+            },
+            url: Some(asked.to_string()),
         };
     }
     if code == 200 {
@@ -1087,7 +1109,10 @@ mod tests {
 
     #[test]
     fn portal_http_parser_extracts_redirect_host_without_exposing_url_in_state() {
-        let clear = parse_http_portal("HTTP/1.1 204 No Content\r\n\r\n");
+        let clear = parse_http_portal(
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "http://probe.example.com/204",
+        );
         assert_eq!(clear.state, PortalState::Clear);
         assert!(clear.url.is_none());
 
@@ -1111,8 +1136,55 @@ mod tests {
         );
 
         assert_eq!(
-            parse_http_portal("HTTP/1.1 200 OK\r\n\r\n<html>login</html>").state,
+            parse_http_portal(
+                "HTTP/1.1 200 OK\r\n\r\n<html>login</html>",
+                "http://probe.example.com/204"
+            )
+            .state,
             PortalState::Suspected
+        );
+    }
+
+    /// `default via 192.0.2.1 dev eth0 linkdown`: a static address keeps its
+    /// route when the cable is out.
+    #[test]
+    fn a_route_whose_link_has_no_carrier_is_known_as_one() {
+        for (flags, dead) in [(0u32, false), (16, true), (1, true)] {
+            let mut r = vec![0u8; 12];
+            r[0] = AF_INET;
+            r[4] = RT_TABLE_MAIN as u8;
+            r[7] = 1;
+            r[8..12].copy_from_slice(&flags.to_ne_bytes());
+            push_rta(&mut r, RTA_GATEWAY, &[192, 0, 2, 1]);
+            push_rta(&mut r, RTA_OIF, &2i32.to_ne_bytes());
+            let mut buf = vec![];
+            push_nlmsg(&mut buf, RTM_NEWROUTE, &r);
+            assert_eq!(parse_nl_routes(&buf)[0].dead, dead, "{flags}");
+        }
+    }
+
+    #[test]
+    fn a_portal_s_own_page_can_be_opened() {
+        let url = |answer: &str| {
+            let r = parse_http_portal(answer, "http://probe.example.com:8080/204?x=1");
+            assert!(r.state.is_captive(), "{answer}");
+            r.url.unwrap_or_default()
+        };
+        assert_eq!(
+            url("HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n"),
+            "http://probe.example.com:8080/login"
+        );
+        assert_eq!(
+            url("HTTP/1.1 302 Found\r\nLocation: //portal.example.com/in\r\n\r\n"),
+            "http://portal.example.com/in"
+        );
+        assert_eq!(
+            url("HTTP/1.1 302 Found\r\nLocation: javascript:x()\r\n\r\n"),
+            ""
+        );
+        assert_eq!(
+            url("HTTP/1.1 511 Network Authentication Required\r\n\r\n"),
+            "http://probe.example.com:8080/204?x=1"
         );
     }
 

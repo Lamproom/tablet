@@ -338,7 +338,7 @@ impl Model {
     pub fn set_lan_check(
         &mut self,
         mut check: crate::network::LanCheck,
-        portal_page: bool,
+        mut portal_page: bool,
         wall: f64,
     ) {
         let was_captive = self.portal_seen;
@@ -384,9 +384,18 @@ impl Model {
         match check.portal {
             crate::network::PortalState::Captive { .. } => self.portal_seen = true,
             crate::network::PortalState::Clear => self.portal_seen = false,
-            crate::network::PortalState::Suspected => {}
+            // Nor does it take the sign-in page away.
+            crate::network::PortalState::Suspected => {
+                if let Some(was) = self.network.lan.take()
+                    && self.portal_seen
+                    && was.portal.is_captive()
+                {
+                    check.portal = was.portal;
+                    portal_page = self.network.portal_page;
+                }
+            }
         }
-        self.network.portal_page = portal_page && now_captive;
+        self.network.portal_page = portal_page && check.portal.is_captive();
         self.network.lan = Some(check);
     }
 
@@ -3063,6 +3072,39 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         assert!(!cleared(&m));
         m.set_lan_check(check(PortalState::Clear), false, 20.0);
         assert!(cleared(&m));
+    }
+
+    #[test]
+    fn a_portal_check_that_fails_keeps_the_sign_in_page() {
+        use crate::network::{LanCheck, NetworkSnapshot, PortalState};
+        let mut m = Model::new(Config::default(), None, vec![], vec![]);
+        let check = |portal| LanCheck {
+            portal,
+            ..Default::default()
+        };
+        m.set_network(
+            NetworkSnapshot {
+                online: true,
+                default_device: Some("wlan0".into()),
+                ..Default::default()
+            },
+            0.0,
+        );
+        let captive = PortalState::Captive {
+            portal_host: "portal.example.com".into(),
+        };
+        m.set_lan_check(check(captive), true, 0.0);
+        m.refresh(0.0);
+        assert_eq!(m.snap.lamp, "portal");
+        for at in [120.0, 240.0] {
+            m.set_lan_check(check(PortalState::Suspected), false, at);
+            m.refresh(at);
+            assert_eq!(m.snap.lamp, "portal");
+            assert!(m.snap.network.portal_page);
+        }
+        m.set_lan_check(check(PortalState::Clear), false, 360.0);
+        m.refresh(360.0);
+        assert_ne!(m.snap.lamp, "portal");
     }
 
     #[test]

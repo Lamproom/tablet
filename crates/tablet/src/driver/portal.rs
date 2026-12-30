@@ -70,8 +70,16 @@ fn http_get(url: &str, timeout: Duration, headers_only: bool) -> Result<String> 
         .checked_duration_since(Instant::now())
         .ok_or_else(|| anyhow!("portal check timed out"))?;
     stream.set_write_timeout(Some(left))?;
+    let mut at = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    if port != 80 {
+        at = format!("{at}:{port}");
+    }
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: tablet\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {at}\r\nUser-Agent: tablet\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes())?;
     let mut buf = Vec::with_capacity(4096);
@@ -119,7 +127,7 @@ pub fn check_portal(portal_url: &str, timeout: Duration) -> (PortalCheckResult, 
     let start = Instant::now();
     match http_get(portal_url, timeout, true) {
         Ok(resp) => (
-            parse_http_portal(&resp),
+            parse_http_portal(&resp, portal_url.trim()),
             Some(start.elapsed().as_millis() as u64),
         ),
         Err(_) => (

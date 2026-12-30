@@ -446,7 +446,11 @@ pub fn run_lan_check(d: &Shared) {
     if net_ctx(st.m.network()) != start_ctx {
         return;
     }
-    st.portal_url = portal_res.url;
+    // A check that failed says nothing of the page there was.
+    let unsure = check.portal == PortalState::Suspected && st.m.network().is_captive();
+    if !unsure {
+        st.portal_url = portal_res.url;
+    }
     st.m.set_lan_check(check, has_portal_url, now());
     refresh(d, &mut st);
 }
