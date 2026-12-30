@@ -613,6 +613,10 @@ const NM_DEVICE: &str = "org.freedesktop.NetworkManager.Device";
 const NM_WIRELESS: &str = "org.freedesktop.NetworkManager.Device.Wireless";
 const NM_AP: &str = "org.freedesktop.NetworkManager.AccessPoint";
 
+/// What a profile says of its network: the name, whether it joins by itself,
+/// what joining takes, and the one interface it is for, if it names one.
+type Profile = (String, bool, WifiSecurity, Option<String>);
+
 /// The saved networks: by name, each profile, whether it joins by itself and
 /// what it is for.
 type Saved = HashMap<String, Vec<(OwnedObjectPath, bool, WifiSecurity)>>;
@@ -630,6 +634,11 @@ fn nm_fitting(
     })
 }
 
+/// The profile is for `iface`, or for any.
+fn nm_joins_on((.., of): &Profile, iface: Option<&str>) -> bool {
+    iface.is_none() || of.is_none() || of.as_deref() == iface
+}
+
 /// What NetworkManager said before and need not be asked again: each saved
 /// network, access point and device is a call of its own, and one link
 /// changing asks for them all.
@@ -638,7 +647,7 @@ pub struct NmKnown {
     /// Whose words these are. Another NetworkManager has said nothing yet.
     owner: String,
     /// The profiles, with the network of those that are for Wi-Fi.
-    profiles: HashMap<OwnedObjectPath, Option<(String, bool, WifiSecurity)>>,
+    profiles: HashMap<OwnedObjectPath, Option<Profile>>,
     /// Since when: somebody else may change one, and nothing here hears it.
     profiles_at: Option<std::time::Instant>,
     /// Which devices are not Wi-Fi.
@@ -718,11 +727,14 @@ fn nm_wifi_device(
     Err(anyhow!("no Wi-Fi device found in NetworkManager"))
 }
 
-/// The saved networks. A profile that is in `known` is not asked about again.
+/// The saved networks, for `iface` only those it can join: NetworkManager ties
+/// a profile to the interface it was made on, and refuses it on another. A
+/// profile that is in `known` is not asked about again.
 fn nm_saved_connections(
     conn: &Connection,
     owner: &str,
-    known: &mut HashMap<OwnedObjectPath, Option<(String, bool, WifiSecurity)>>,
+    iface: Option<&str>,
+    known: &mut HashMap<OwnedObjectPath, Option<Profile>>,
 ) -> Result<Saved> {
     let paths: Vec<OwnedObjectPath> = nm_call(
         conn,
@@ -750,26 +762,26 @@ fn nm_saved_connections(
             };
             known.insert(p.clone(), nm_wifi_profile(&settings));
         }
-        if let Some((ssid, auto, sec)) = &known[&p] {
+        if let Some(profile) = &known[&p]
+            && nm_joins_on(profile, iface)
+        {
+            let (ssid, auto, sec, _) = profile;
             out.entry(ssid.clone()).or_default().push((p, *auto, *sec));
         }
     }
     Ok(out)
 }
 
-/// The network a profile is for, whether it joins by itself and what joining
-/// takes, if it is a Wi-Fi one.
-fn nm_wifi_profile(
-    settings: &HashMap<String, HashMap<String, OwnedVariant>>,
-) -> Option<(String, bool, WifiSecurity)> {
+/// What a profile says of its network, if it is a Wi-Fi one.
+fn nm_wifi_profile(settings: &HashMap<String, HashMap<String, OwnedVariant>>) -> Option<Profile> {
     let Value::Bytes(ssid) = dbus::value(settings.get("802-11-wireless")?.get("ssid")?) else {
         return None;
     };
-    let auto = settings
-        .get("connection")
-        .and_then(|c| c.get("autoconnect"))
-        .and_then(|v| dbus::value(v).as_bool())
-        .unwrap_or(true);
+    let of = |key| Some(dbus::value(settings.get("connection")?.get(key)?));
+    let auto = of("autoconnect").and_then(|v| v.as_bool()).unwrap_or(true);
+    let iface = of("interface-name")
+        .and_then(|v| v.as_str().map(String::from))
+        .filter(|i| !i.is_empty());
     let key_mgmt = settings
         .get("802-11-wireless-security")
         .and_then(|s| s.get("key-mgmt"))
@@ -781,7 +793,8 @@ fn nm_wifi_profile(
         Some(k) if k.starts_with("wpa-eap") => WifiSecurity::Enterprise,
         Some(_) => WifiSecurity::Wpa2,
     };
-    Some((String::from_utf8_lossy(&ssid).into_owned(), auto, sec))
+    let ssid = String::from_utf8_lossy(&ssid).into_owned();
+    Some((ssid, auto, sec, iface))
 }
 
 /// The access point's name as it is on the air, and what joining it takes.
@@ -843,7 +856,7 @@ fn nm_read(conn: &Connection, known: &mut NmKnown) -> Result<WifiState> {
     let Ok((dev_path, iface)) = nm_wifi_device(conn, owner, &mut known.others) else {
         return Ok(state);
     };
-    state.device = Some(iface);
+    state.device = Some(iface.clone());
     let changed = NM_CHANGED.swap(false, std::sync::atomic::Ordering::AcqRel);
     if changed
         || known
@@ -853,7 +866,7 @@ fn nm_read(conn: &Connection, known: &mut NmKnown) -> Result<WifiState> {
         known.profiles.clear();
         known.profiles_at = Some(std::time::Instant::now());
     }
-    let saved = nm_saved_connections(conn, owner, &mut known.profiles)?;
+    let saved = nm_saved_connections(conn, owner, Some(&iface), &mut known.profiles)?;
     let wireless = nm_props(conn, owner, &dev_path, NM_WIRELESS)?;
     let active_ap = wireless
         .get("ActiveAccessPoint")
@@ -963,12 +976,12 @@ fn nm_connect(
 ) -> Result<()> {
     let owner =
         dbus::owner(conn, NM_BUS)?.ok_or_else(|| anyhow!("NetworkManager is not running"))?;
-    let (dev_path, _) = nm_wifi_device(conn, &owner, &mut Default::default())?;
+    let (dev_path, iface) = nm_wifi_device(conn, &owner, &mut Default::default())?;
     let mut resolved_sec = security.map(WifiSecurity::parse_slug);
     // A name that is not UTF-8 is only known here as it is shown. What is on
     // the air says it whole.
     let mut raw_ssid = ssid.as_bytes().to_vec();
-    let saved = nm_saved_connections(conn, &owner, &mut Default::default())?;
+    let saved = nm_saved_connections(conn, &owner, Some(&iface), &mut Default::default())?;
     let profiles = saved.get(ssid).map(Vec::as_slice).unwrap_or_default();
     if !hidden && (resolved_sec.is_none() || ssid.contains('\u{fffd}')) {
         let mut found = vec![];
@@ -1162,7 +1175,7 @@ fn nm_disconnect(conn: &Connection) -> Result<()> {
 fn nm_forget(conn: &Connection, ssid: &str) -> Result<()> {
     let owner =
         dbus::owner(conn, NM_BUS)?.ok_or_else(|| anyhow!("NetworkManager is not running"))?;
-    let saved = nm_saved_connections(conn, &owner, &mut Default::default())?;
+    let saved = nm_saved_connections(conn, &owner, None, &mut Default::default())?;
     let Some(matches) = saved.get(ssid) else {
         return Err(anyhow!("network `{ssid}` is not saved"));
     };
@@ -1181,7 +1194,8 @@ fn nm_forget(conn: &Connection, ssid: &str) -> Result<()> {
 fn nm_set_auto_connect(conn: &Connection, ssid: &str, enabled: bool) -> Result<()> {
     let owner =
         dbus::owner(conn, NM_BUS)?.ok_or_else(|| anyhow!("NetworkManager is not running"))?;
-    let saved = nm_saved_connections(conn, &owner, &mut Default::default())?;
+    let (_, iface) = nm_wifi_device(conn, &owner, &mut Default::default())?;
+    let saved = nm_saved_connections(conn, &owner, Some(&iface), &mut Default::default())?;
     let (path, _, _) = saved
         .get(ssid)
         .and_then(|v| v.first())
@@ -1281,5 +1295,23 @@ mod tests {
         let pick = |pw| nm_pick(found(), pw, &saved(&[Open])).unwrap().1;
         assert_eq!(pick(false), Open, "the saved one");
         assert_eq!(pick(true), Wpa2, "the one the passphrase is for");
+    }
+
+    /// The profile of another adapter was the one that was joined, which
+    /// NetworkManager refuses, also with this one's own saved beside it.
+    #[test]
+    fn a_profile_of_another_interface_is_not_this_one_s() {
+        let v = |v: Variant<'_>| OwnedVariant::try_from(v).unwrap();
+        let joins = |of: Option<&str>, on| {
+            let mut c = HashMap::from([("id".to_string(), v("Home".into()))]);
+            if let Some(n) = of {
+                c.insert("interface-name".into(), v(n.into()));
+            }
+            let w = HashMap::from([("ssid".to_string(), v(b"Home".to_vec().into()))]);
+            let s = HashMap::from([("connection".into(), c), ("802-11-wireless".into(), w)]);
+            nm_joins_on(&nm_wifi_profile(&s).unwrap(), on)
+        };
+        assert!(joins(Some("wlan1"), Some("wlan1")) && !joins(Some("wlan0"), Some("wlan1")));
+        assert!(joins(None, Some("wlan1")) && joins(Some("wlan0"), None));
     }
 }
