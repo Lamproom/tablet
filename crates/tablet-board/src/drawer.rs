@@ -926,10 +926,19 @@ impl Board {
     pub(crate) fn restore_focus_in(&self, container: &gtk::Box, prev: Option<String>) {
         if let Some(name) = prev {
             let same = named(container, &name);
+            self.scroll_to_focus(false);
             if same.is_none_or(|w| !w.grab_focus()) {
                 gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
                 self.unfocused.set(true);
             }
+            self.scroll_to_focus(true);
+        }
+    }
+
+    /// Whether the list goes to what gets the focus.
+    fn scroll_to_focus(&self, on: bool) {
+        if let Some(v) = self.scroll.child().and_downcast::<gtk::Viewport>() {
+            v.set_scroll_to_focus(on);
         }
     }
 
@@ -2055,10 +2064,7 @@ impl Board {
         }
         // The focus goes back without taking the list back to it: the wheel
         // may have gone elsewhere since.
-        let view = self.scroll.child().and_downcast::<gtk::Viewport>();
-        if let Some(v) = &view {
-            v.set_scroll_to_focus(false);
-        }
+        self.scroll_to_focus(false);
         if let Some(t) = typing_hidden.filter(|t| t.is_ancestor(&self.content)) {
             t.grab_focus_without_selecting();
         }
@@ -2100,9 +2106,7 @@ impl Board {
             gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
             self.unfocused.set(true);
         }
-        if let Some(v) = &view {
-            v.set_scroll_to_focus(true);
-        }
+        self.scroll_to_focus(true);
         {
             let drawn = self.drawn.borrow();
             self.since
