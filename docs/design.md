@@ -401,7 +401,10 @@ saved, and for an open one last.
 
 WireGuard links come from the kernel, so they are followed also when
 openvpn3's sessions cannot be read. Bringing one up or down shows as
-`starting` while it runs, and a failure keeps its own words.
+`starting` while it runs, and a failure keeps its own words. `wg-quick`
+cannot be stopped halfway, so what a cancelled connect brings up is taken
+down after it: until then that link is nobody's tunnel, and a new connect of
+the same profile waits.
 
 A captive portal is over once a check gets the answer that says so. A check
 that fails, or gets something else, clears nothing.
