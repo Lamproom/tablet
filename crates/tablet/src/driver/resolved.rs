@@ -13,6 +13,9 @@ const RESOLVED_PATH: &str = "/org/freedesktop/resolve1";
 const RESOLVED_MANAGER: &str = "org.freedesktop.resolve1.Manager";
 const RESOLVED_LINK: &str = "org.freedesktop.resolve1.Link";
 
+/// The name `systemd-resolved`'s own DNS, of no link, goes by.
+const GLOBAL: &str = "global";
+
 /// Reads global and per-link `systemd-resolved` configuration without
 /// starting `systemd-resolved` when it is not running. `names` are the
 /// interfaces by index; only those with DNS of their own and the `default`
@@ -50,7 +53,7 @@ pub fn summary(
             let Some(idx) = l.first().and_then(Value::as_i64).map(|x| x as i32) else {
                 continue;
             };
-            if idx <= 0 {
+            if idx < 0 {
                 continue;
             }
             if let Some(Value::Bytes(b)) = l.get(2)
@@ -67,7 +70,7 @@ pub fn summary(
             let Some(idx) = l.first().and_then(Value::as_i64).map(|x| x as i32) else {
                 continue;
             };
-            if idx <= 0 {
+            if idx < 0 {
                 continue;
             }
             if let Some(name) = l.get(1).and_then(Value::as_str) {
@@ -116,6 +119,20 @@ pub fn summary(
         }
     }
     links.sort_by(|a, b| a.device.cmp(&b.device));
+    // Asked beside the links that are a default, and so named after them.
+    let servers = servers_by_idx.remove(&0).unwrap_or_default();
+    let domains = domains_by_idx.remove(&0).unwrap_or_default();
+    if !servers.is_empty() || !domains.is_empty() {
+        links.push(ResolverLink {
+            ifindex: 0,
+            device: GLOBAL.into(),
+            servers,
+            domains,
+            default_route: true,
+            llmnr: None,
+            mdns: None,
+        });
+    }
     Some(ResolverSummary {
         mode,
         llmnr_global,
