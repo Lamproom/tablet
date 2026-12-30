@@ -931,7 +931,7 @@ pub fn why_trace(d: &Shared, target: &str) -> TraceReport {
                     .profile(&p.name)
                     .cloned()
                     .unwrap_or_else(|| (*p).clone());
-                let offline = !snap.network.online && snap.network.seen_online;
+                let offline = snap.network.offline();
                 let (text, code) = crate::cli::verdict(&report.host, &updated, offline, now());
                 report.exit_code = code;
                 report.summary = format!(
@@ -978,7 +978,7 @@ pub fn why_trace(d: &Shared, target: &str) -> TraceReport {
                     "{} is blocked behind a captive portal. Local network is the problem, not the service.",
                     report.host
                 );
-            } else if snap.network.seen_online && !snap.network.online {
+            } else if snap.network.offline() {
                 report.exit_code = crate::cli::VPN_DOWN;
                 report.summary = format!(
                     "{} cannot be reached: this machine has no default route.",
