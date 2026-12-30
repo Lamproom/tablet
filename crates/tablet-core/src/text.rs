@@ -323,8 +323,7 @@ fn local_civil_day(t: f64) -> i64 {
 /// Hour, minute and a day number that grows by one each local day.
 fn local(t: f64) -> (i32, i32, i64) {
     let tm = tm(t);
-    let day = (tm.tm_year as i64) * 400 + tm.tm_yday as i64;
-    (tm.tm_hour, tm.tm_min, day)
+    (tm.tm_hour, tm.tm_min, local_civil_day(t))
 }
 
 #[cfg(test)]
@@ -449,5 +448,22 @@ mod tests {
         assert_eq!(day_heading(evening_prev, morning_today), "YESTERDAY");
         assert!(when(evening_prev, morning_today).starts_with("yesterday "));
         assert_eq!(day_heading(morning_today, midnight + 7200.0), "TODAY");
+    }
+
+    #[test]
+    fn new_year_s_eve_was_yesterday() {
+        // Noon UTC on 2026-12-31 and a day later: the year turns between them
+        // in every time zone short of +12.
+        let (eve, day) = (1_798_718_400.0, 1_798_804_800.0);
+        assert!(
+            when(eve, day).starts_with("yesterday "),
+            "{}",
+            when(eve, day)
+        );
+        assert!(
+            !short_when(eve, day).contains("Dec"),
+            "{}",
+            short_when(eve, day)
+        );
     }
 }
