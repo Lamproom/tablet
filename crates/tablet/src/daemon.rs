@@ -1455,6 +1455,7 @@ fn connect(d: &Shared, profile: Option<String>) -> Result<String> {
     if !wg.is_empty() {
         match phase {
             Phase::Held => return Ok(format!("{name} is already connected")),
+            Phase::Starting => return Ok(format!("{name} is already connecting")),
             Phase::Stale | Phase::Failed | Phase::Dropped => return reconnect(d, Some(name)),
             _ => {}
         }
