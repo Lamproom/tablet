@@ -354,12 +354,12 @@ pub fn request(req: &Request) -> Result<Reply> {
         Request::Check { .. }
         | Request::CheckNetwork
         | Request::Why { .. }
-        | Request::Connect { .. }
         | Request::Disconnect { .. }
-        | Request::Reconnect { .. }
         | Request::Ack { .. }
-        | Request::Answer { .. }
         | Request::Doctor => 90,
+        // `wg-quick` alone looks for the server for minutes when nobody
+        // answers its name, and may have to wait for the one before.
+        Request::Connect { .. } | Request::Reconnect { .. } | Request::Answer { .. } => 600,
         Request::WifiConnect { .. } => 45,
         Request::WifiScan
         | Request::WifiPower { .. }
