@@ -209,7 +209,9 @@ fn load_history() -> Vec<Entry> {
             .filter_map(|e| serde_json::to_string(e).ok())
             .map(|l| l + "\n")
             .collect();
-        let _ = std::fs::write(paths::history_file(), body);
+        if let Err(e) = replace(&paths::history_file(), &body) {
+            log!("tablet: shortening the history: {e}");
+        }
     }
     v
 }
@@ -244,14 +246,18 @@ fn load_red() -> Vec<Red> {
         .unwrap_or_default()
 }
 
+/// Writes a file whole or not at all: a full disk or a kill halfway leaves
+/// the one there was.
+fn replace(file: &std::path::Path, body: &str) -> std::io::Result<()> {
+    let tmp = file.with_extension("tmp");
+    paths::private_dir(&paths::state_dir())?;
+    let _ = std::fs::remove_file(&tmp);
+    paths::append(&tmp)?.write_all(body.as_bytes())?;
+    std::fs::rename(&tmp, file)
+}
+
 fn keep_red(red: &[Red]) {
-    let tmp = paths::red_file().with_extension("tmp");
-    let write = || -> std::io::Result<()> {
-        paths::private_dir(&paths::state_dir())?;
-        let _ = std::fs::remove_file(&tmp);
-        paths::append(&tmp)?.write_all(serde_json::to_string(red)?.as_bytes())?;
-        std::fs::rename(&tmp, paths::red_file())
-    };
+    let write = || replace(&paths::red_file(), &serde_json::to_string(red)?);
     if let Err(e) = write() {
         log!("tablet: remembering what is red: {e}");
     }
