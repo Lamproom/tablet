@@ -490,8 +490,13 @@ mod mac {
         }
         let exe = std::env::current_exe()?;
         std::fs::create_dir_all("/Library/PrivilegedHelperTools")?;
-        std::fs::copy(&exe, INSTALLED)?;
-        std::fs::set_permissions(INSTALLED, std::fs::Permissions::from_mode(0o755))?;
+        // A new file in the old one's place: macOS remembers the signature of
+        // one that has run, and kills it when its contents are others.
+        let new = format!("{INSTALLED}.new");
+        let _ = std::fs::remove_file(&new);
+        std::fs::copy(&exe, &new)?;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&new, INSTALLED)?;
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
