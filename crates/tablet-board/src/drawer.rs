@@ -419,6 +419,8 @@ pub struct Board {
     last_hints: RefCell<Vec<(&'static str, &'static str)>>,
     /// The footer says what a second press would do, instead of the keys.
     prompting: Cell<bool>,
+    /// What the notice line last said for a moment, and for how long.
+    flashed: RefCell<Option<(String, Tone, Duration)>>,
     /// Daemon liveness and quiet-period ping state.
     live: Cell<Liveness>,
     /// The stream is back and its first snapshot has not come yet.
@@ -542,6 +544,7 @@ impl Board {
             footer_box,
             last_hints: RefCell::new(vec![]),
             prompting: Cell::new(false),
+            flashed: RefCell::new(None),
             live: Cell::new(Liveness::default()),
             relinked: Cell::new(false),
             unfocused: Cell::new(false),
@@ -1323,6 +1326,7 @@ impl Board {
         } else {
             (Tone::Info, NOTICE_FOR)
         };
+        *self.flashed.borrow_mut() = Some((text.to_string(), tone, lasts));
         self.notice.flash(text, tone, lasts);
     }
 
@@ -1498,10 +1502,23 @@ impl Board {
     /// Says what a second press would do, where the keys are listed: a line
     /// at the top would push the button out from under the pointer.
     fn prompt(&self, text: &str) {
-        self.notice.end_flash();
+        // What is said above goes on while the second press may come: taken
+        // away now, it would pull the button up from under the pointer.
+        if let Some((said, tone, lasts)) = self.flashed.borrow().as_ref()
+            && self.notice.widget().is_visible()
+            && self.notice.widget().text() == said.as_str()
+        {
+            let lasts = (*lasts).max(NOTICE_FOR + Duration::from_secs(1));
+            self.notice.flash(said, *tone, lasts);
+        }
         let b = &self.footer_box;
         if !self.prompting.replace(true) {
-            b.set_size_request(-1, b.height());
+            // With its padding and border, or the panel shrinks by them and
+            // moves the button away next to a bottom bar.
+            let tall = b
+                .compute_bounds(b)
+                .map_or(b.height(), |r| r.height().ceil() as i32);
+            b.set_size_request(-1, tall);
         }
         clear(b);
         let l = kit::ellipsized(text, &["prompt"], gtk::pango::EllipsizeMode::Middle);
@@ -2187,7 +2204,8 @@ impl Board {
                 return;
             }
             let key = match &act {
-                Act::Send(Request::Reconnect { profile: Some(p) }) if confirm => Some(p.as_str()),
+                // Also when it went stale since and one press is enough.
+                Act::Send(Request::Reconnect { profile: Some(p) }) => Some(p.as_str()),
                 _ => None,
             };
             if d.cancels_first_press(key) {
@@ -2197,7 +2215,13 @@ impl Board {
                 // A double click is one press.
                 Act::Send(Request::Reconnect { profile: Some(p) })
                     if confirm && (d.just_pressed(p) || !d.pressed_again(p, "Press again")) => {}
-                Act::Send(req) => d.send(req.clone()),
+                Act::Send(req) => {
+                    if key.is_some() {
+                        d.again.borrow_mut().reset();
+                        d.end_prompt();
+                    }
+                    d.send(req.clone());
+                }
                 Act::Check(p) => d.check(Some(p.clone())),
                 Act::Copy(text) => {
                     w.clipboard().set_text(text);
