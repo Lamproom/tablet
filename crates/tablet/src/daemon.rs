@@ -369,7 +369,17 @@ fn carry_out(d: &Shared, st: &mut State, effects: Vec<Effect>) {
             Effect::Notify(notice) => {
                 #[cfg(target_os = "linux")]
                 {
-                    crate::driver::notify::send_async(notice, st.desktop.clone());
+                    let d = d.clone();
+                    let open = Arc::new(move || {
+                        to_board(
+                            &d,
+                            Event::Show {
+                                anchor: None,
+                                tab: Some("now".into()),
+                            },
+                        );
+                    });
+                    crate::driver::notify::send_async(notice, st.desktop.clone(), open);
                 }
                 #[cfg(not(target_os = "linux"))]
                 let _ = notice;
@@ -455,6 +465,9 @@ fn rescan(d: &Shared) {
             log!("tablet: reading openvpn3's sessions: {e:#}");
             let mut st = d.lock();
             st.m.scan_failed();
+            // WireGuard is the kernel's, which did answer.
+            let wg = crate::daemon_net::fold_wireguard(&st.m.cfg, &st.m.network().links);
+            st.m.wireguard(read, wg, mono());
             refresh(d, &mut st);
         }
     }
@@ -488,6 +501,7 @@ impl Daemon {
         self.dirty_cv.notify_one();
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn mark_all(&self) {
         self.mark(|q| q.all = true);
     }
@@ -1073,6 +1087,56 @@ fn launch(d: &Shared, profile: &str, only_if_off: bool) -> Result<()> {
     spawn_start(d, profile, id, launch).map_err(|e| failed(format!("{e:#}")))
 }
 
+/// Takes a WireGuard link down and up again (for a reconnect), or up. The
+/// profile is starting meanwhile, so a link that is gone in between is not a
+/// tunnel that dropped, and one that will not come up says why.
+#[cfg(target_os = "linux")]
+fn launch_wg(d: &Shared, profile: &str, wg: &str, only_if_off: bool) -> Result<()> {
+    use crate::driver::wireguard;
+    let look = || {
+        crate::daemon_net::refresh_network(d);
+        rescan(d);
+    };
+    let (id, had) = {
+        let mut st = d.lock();
+        let had = !st.m.paths_of(profile).is_empty();
+        let id = match st.m.begin_start(profile, only_if_off, mono()) {
+            Ok(id) => id,
+            Err(Phase::Held) => return Err(anyhow!("{profile} is already connected")),
+            Err(_) => return Err(anyhow!("{profile} is already connecting")),
+        };
+        refresh(d, &mut st);
+        (id, had)
+    };
+    if had {
+        if let Err(e) = wireguard::down(wg) {
+            log!("tablet: {profile}: wireguard down before reconnect: {e:#}");
+        }
+        look();
+        let mut st = d.lock();
+        if !st.m.paths_of(profile).is_empty() {
+            // It would not go, so it is what there is to show.
+            st.m.refused(profile);
+            refresh(d, &mut st);
+        }
+    }
+    let up = wireguard::up(wg);
+    look();
+    let mut st = d.lock();
+    let there = !st.m.paths_of(profile).is_empty();
+    let failed = match up {
+        Err(e) => Some(format!("{e:#}")),
+        Ok(()) if !there => Some(format!("{wg} is not a WireGuard interface that is up")),
+        Ok(()) => None,
+    };
+    if let Some(why) = failed {
+        st.m.start_failed(profile, id, why.clone());
+        refresh(d, &mut st);
+        return Err(anyhow!(why));
+    }
+    Ok(())
+}
+
 /// Runs the driver's command for a profile (`openvpn3 session-start
 /// --config <ovpn>`) on a helper thread. openvpn3 opens the web sign-in
 /// page itself.
@@ -1292,9 +1356,7 @@ fn connect(d: &Shared, profile: Option<String>) -> Result<String> {
         }
         #[cfg(target_os = "linux")]
         {
-            crate::driver::wireguard::up(&wg)?;
-            crate::daemon_net::refresh_network(d);
-            rescan(d);
+            launch_wg(d, &name, &wg, true)?;
             return Ok(format!("connecting {name}"));
         }
         #[cfg(not(target_os = "linux"))]
@@ -1460,12 +1522,7 @@ fn reconnect(d: &Shared, profile: Option<String>) -> Result<String> {
     if let Some(wg) = wg {
         #[cfg(target_os = "linux")]
         {
-            if let Err(e) = crate::driver::wireguard::down(&wg) {
-                log!("tablet: {name}: wireguard down before reconnect: {e:#}");
-            }
-            crate::driver::wireguard::up(&wg)?;
-            crate::daemon_net::refresh_network(d);
-            rescan(d);
+            launch_wg(d, &name, &wg, false)?;
             return Ok(format!("reconnecting {name}"));
         }
         #[cfg(not(target_os = "linux"))]
@@ -2134,6 +2191,7 @@ pub fn run() -> Result<i32> {
         let d2 = d.clone();
         d.driver.watch(Arc::new(move |sig| on_signal(&d2, sig)));
     }
+    d.net.start_details(d.clone());
     // Initial network snapshot bounded like openvpn3's scan so a hung D-Bus service cannot stall startup.
     {
         let (tx, rx) = std::sync::mpsc::channel();

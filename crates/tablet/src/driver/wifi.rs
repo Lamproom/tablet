@@ -62,24 +62,17 @@ pub fn detect(conn: &Connection, pref: &str) -> WifiBackend {
     }
 }
 
-/// Reads current Wi-Fi radio state and scanned networks.
-pub fn read(conn: &Connection, pref: &str, rfkill_blocked: bool) -> WifiState {
+/// Reads current Wi-Fi radio state and scanned networks. `None` when the
+/// backend runs and does not answer.
+pub fn read(conn: &Connection, pref: &str, rfkill_blocked: bool) -> Option<WifiState> {
     let backend = detect(conn, pref);
     let mut state = match backend {
-        WifiBackend::Iwd => iwd_read(conn).unwrap_or_else(|e| {
-            log!("tablet: iwd read: {e:#}");
-            WifiState {
-                backend: "iwd".into(),
-                ..Default::default()
-            }
-        }),
-        WifiBackend::NetworkManager => nm_read(conn).unwrap_or_else(|e| {
-            log!("tablet: NetworkManager read: {e:#}");
-            WifiState {
-                backend: "networkmanager".into(),
-                ..Default::default()
-            }
-        }),
+        WifiBackend::Iwd => iwd_read(conn)
+            .inspect_err(|e| log!("tablet: iwd read: {e:#}"))
+            .ok()?,
+        WifiBackend::NetworkManager => nm_read(conn)
+            .inspect_err(|e| log!("tablet: NetworkManager read: {e:#}"))
+            .ok()?,
         WifiBackend::None => WifiState {
             backend: "none".into(),
             ..Default::default()
@@ -91,7 +84,7 @@ pub fn read(conn: &Connection, pref: &str, rfkill_blocked: bool) -> WifiState {
             .cmp(&a.connected)
             .then(b.rssi_dbm.cmp(&a.rssi_dbm))
     });
-    state
+    Some(state)
 }
 
 pub fn set_power(conn: &Connection, pref: &str, enabled: bool) -> Result<()> {
@@ -679,9 +672,10 @@ fn nm_read(conn: &Connection) -> Result<WifiState> {
         Some(dbus::PROPERTIES),
         "Get",
         &(NM_BUS, "WirelessEnabled"),
-    ))
+    ))?
+    .body()
+    .deserialize::<OwnedVariant>()
     .ok()
-    .and_then(|r| r.body().deserialize::<OwnedVariant>().ok())
     .and_then(|v| dbus::value(&v).as_bool())
     .unwrap_or(false);
     state.powered = powered;

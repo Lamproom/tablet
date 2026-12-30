@@ -14,12 +14,19 @@ const RESOLVED_MANAGER: &str = "org.freedesktop.resolve1.Manager";
 const RESOLVED_LINK: &str = "org.freedesktop.resolve1.Link";
 
 /// Reads global and per-link `systemd-resolved` configuration without
-/// starting `systemd-resolved` when it is not running.
-pub fn summary(conn: &Connection) -> ResolverSummary {
+/// starting `systemd-resolved` when it is not running. `names` are the
+/// interfaces by index; only those with DNS of their own and the `default`
+/// one are asked about, so a host full of containers costs nothing. `None`
+/// when it runs and does not answer.
+pub fn summary(
+    conn: &Connection,
+    names: &HashMap<i32, String>,
+    default: Option<i32>,
+) -> Option<ResolverSummary> {
     if !dbus::has_owner(conn, RESOLVED) {
-        return ResolverSummary::default();
+        return Some(ResolverSummary::default());
     }
-    let mgr_props = get_all(conn, RESOLVED_PATH, RESOLVED_MANAGER).unwrap_or_default();
+    let mgr_props = get_all(conn, RESOLVED_PATH, RESOLVED_MANAGER).ok()?;
     let mode = mgr_props
         .get("ResolvConfMode")
         .and_then(Value::as_str)
@@ -74,40 +81,48 @@ pub fn summary(conn: &Connection) -> ResolverSummary {
         }
     }
 
+    let mut asked: Vec<i32> = servers_by_idx
+        .keys()
+        .chain(domains_by_idx.keys())
+        .copied()
+        .chain(default)
+        .collect();
+    asked.sort_unstable();
+    asked.dedup();
     let mut links = vec![];
-    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
-        for e in entries.flatten() {
-            let dev = e.file_name().to_string_lossy().into_owned();
-            if dev == "lo" {
-                continue;
-            }
-            let Some(idx) = dbus::ifindex(&dev) else {
-                continue;
-            };
-            let servers = servers_by_idx.remove(&idx).unwrap_or_default();
-            let domains = domains_by_idx.remove(&idx).unwrap_or_default();
-            let (default_route, llmnr, mdns) = link_flags(conn, idx).unwrap_or((false, None, None));
-            if !servers.is_empty() || !domains.is_empty() || default_route {
-                links.push(ResolverLink {
-                    ifindex: idx,
-                    device: dev,
-                    servers,
-                    domains,
-                    default_route,
-                    llmnr,
-                    mdns,
-                });
-            }
+    for idx in asked {
+        let Some(dev) = names.get(&idx) else {
+            continue;
+        };
+        let began = std::time::Instant::now();
+        let flags = link_flags(conn, idx);
+        if flags.is_err() && began.elapsed() >= dbus::HUNG {
+            return None;
+        }
+        // A link that went away meanwhile has none.
+        let (default_route, llmnr, mdns) = flags.unwrap_or((false, None, None));
+        let servers = servers_by_idx.remove(&idx).unwrap_or_default();
+        let domains = domains_by_idx.remove(&idx).unwrap_or_default();
+        if !servers.is_empty() || !domains.is_empty() || default_route {
+            links.push(ResolverLink {
+                ifindex: idx,
+                device: dev.clone(),
+                servers,
+                domains,
+                default_route,
+                llmnr,
+                mdns,
+            });
         }
     }
     links.sort_by(|a, b| a.device.cmp(&b.device));
-    ResolverSummary {
+    Some(ResolverSummary {
         mode,
         llmnr_global,
         mdns_global,
         fallback_servers,
         links,
-    }
+    })
 }
 
 /// Sets `DefaultRoute` on a link via `org.freedesktop.resolve1.Manager.SetLinkDefaultRoute`.

@@ -20,6 +20,10 @@ const RESOLVED_PATH: &str = "/org/freedesktop/resolve1";
 const RESOLVED_MANAGER: &str = "org.freedesktop.resolve1.Manager";
 const RESOLVED_LINK: &str = "org.freedesktop.resolve1.Link";
 
+/// A call that failed after this long was not refused: nobody answered it.
+/// Asking the same service more only waits longer.
+pub const HUNG: Duration = Duration::from_secs(2);
+
 /// A system-bus connection with a custom method-call timeout.
 pub fn connect_timeout(timeout: Duration) -> Result<Connection> {
     Ok(zbus::block_on(

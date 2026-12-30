@@ -369,6 +369,35 @@ and `DT_RUNPATH`/`DT_RPATH` (`$ORIGIN` expanded) and looks for every needed
 library in those paths, the directories in `/etc/ld.so.conf` and its
 includes (a relative one is next to the file that has it), and the usual
 defaults, and then for what those libraries need. Only a library for the same
+## The network
+
+Netlink says when a link, an address or a route changes. The daemon then
+publishes what the kernel knows at once, and one worker thread
+(`net-details`) asks the services for the rest: the Wi-Fi backend, networkd
+and systemd-resolved, at most once a second however many events come. A
+service that hangs costs its own part of the picture for one read and never
+the links, the routes or the lamp: its calls give up after 2 seconds, the
+first that does ends the questions to that service, and what was last known
+of it stays. Only links that have DNS settings, and the default link, are
+asked about in systemd-resolved. A command that wants fresh details waits for
+them 4 seconds at most. After a Wi-Fi scan is asked for, the list is read
+again each second, up to 10 times, without holding up the command.
+
+WireGuard links come from the kernel, so they are followed also when
+openvpn3's sessions cannot be read. Bringing one up or down shows as
+`starting` while it runs, and a failure keeps its own words.
+
+A captive portal is over once a check gets the answer that says so. A check
+that fails, or gets something else, clears nothing.
+
+**Notifications** (`network.notify`): no network and a slow link once they
+have lasted, a portal, stale, dropped, failed and an agent's request. The
+portal and the request have an Open button (and a click on the notification
+does the same), which opens the drawer on Now. Tablet is the one that speaks
+up about the network: Roundhouse holds its own alerts for link speed and a
+missing route back while Tablet runs and shows them, which it reads from the
+lamp (`down`, or `degraded` with the word `lan` or `link`).
+
 machine counts. Any library found nowhere makes openvpn3 **broken**; one this
 user may not read counts as there.
 

@@ -411,7 +411,8 @@ pub fn spawn_watcher(on_change: Arc<dyn Fn() + Send + Sync>) {
                             let cap = Duration::from_millis(400).saturating_sub(first.elapsed());
                             quiet.min(cap).as_millis() as i32
                         }
-                        _ => 5000,
+                        // Nothing changed: sleep until something does.
+                        _ => -1,
                     };
                     let mut pfd = libc::pollfd {
                         fd: fd.as_raw_fd(),

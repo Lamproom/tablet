@@ -1537,12 +1537,22 @@ fn history(count: usize) -> Result<i32> {
     Ok(0)
 }
 
-fn report(ok: Option<bool>, what: &str, detail: &str) {
-    let tag = match ok {
-        Some(true) => "ok  ",
-        Some(false) => "fail",
-        None => "info",
-    };
+thread_local! {
+    /// The doctor's lines, collected for `--json` instead of printed.
+    static COLLECTED: std::cell::RefCell<Option<Vec<serde_json::Value>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn say(level: &str, what: &str, detail: &str) {
+    let kept = COLLECTED.with_borrow_mut(|c| {
+        c.as_mut().is_some_and(|v| {
+            v.push(serde_json::json!({ "name": what, "level": level, "detail": detail }));
+            true
+        })
+    });
+    if kept {
+        return;
+    }
     if detail.is_empty() {
         println!("{tag} {what}");
     } else {
@@ -1593,6 +1603,24 @@ fn doctor_client(cfg: &Config) -> bool {
         report(Some(false), "libraries", &found.summary());
         if cfg.doctor.repair.trim().is_empty() {
             report(
+fn report(ok: Option<bool>, what: &str, detail: &str) {
+    say(
+        match ok {
+            Some(true) => "ok",
+            Some(false) => "fail",
+            None => "info",
+        },
+        what,
+        detail,
+    );
+}
+
+/// Something to look at that does not stop Tablet from working.
+#[cfg(target_os = "linux")]
+fn warn(what: &str, detail: &str) {
+    say("warn", what, detail);
+}
+
                 None,
                 "repair",
                 "rebuild or reinstall openvpn3 (an AUR build: `paru -S --rebuild openvpn3`), or set doctor.repair",
@@ -1702,8 +1730,11 @@ fn doctor_client(cfg: &Config) -> bool {
                 wifi.as_str()
             ),
         );
-        let res = crate::driver::resolved::summary(&conn);
-        if let Some(llmnr) = res.llmnr_global {
+        let res = crate::driver::resolved::summary(&conn, &Default::default(), None);
+        if res.is_none() {
+            warn("systemd-resolved", "running, and it does not answer");
+        }
+        if let Some(llmnr) = res.and_then(|r| r.llmnr_global) {
             report(
                 (llmnr == "no").then_some(true),
                 "LLMNR",

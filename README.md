@@ -96,7 +96,8 @@ That script is what Tablet replaces.
   `lamps.sock` with `network.gantry_push` (Gantry and Waybar both read the JSON
   lines of `tablet bar`, so it is off by default). Trouble transitions (`link_down`, `link_degraded`, `portal`,
   `stale`, `dropped`, waiting agent requests) notify over
-  `org.freedesktop.Notifications`.
+  `org.freedesktop.Notifications`, and the ones that need you (a portal, an
+  agent's request) have an Open button for the drawer.
 - **It opens from the icon you clicked.** The drawer springs out of the bar
   on whichever monitor you clicked, with the same anchoring code as the other
   lamps, and looks and behaves like every other drawer of the suite (their

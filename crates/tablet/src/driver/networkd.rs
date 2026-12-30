@@ -36,13 +36,19 @@ pub fn link_states(conn: &Connection) -> HashMap<i32, String> {
         return out;
     };
     for (idx, _name, obj) in rows {
-        if let Ok(r) = zbus::block_on(conn.call_method(
+        let began = std::time::Instant::now();
+        let reply = zbus::block_on(conn.call_method(
             Some(owner.as_str()),
             obj.as_str(),
             Some(dbus::PROPERTIES),
             "Get",
             &("org.freedesktop.network1.Link", "AdministrativeState"),
-        )) && let Ok(v) = r.body().deserialize::<zbus::OwnedVariant>()
+        ));
+        if reply.is_err() && began.elapsed() >= dbus::HUNG {
+            break;
+        }
+        if let Ok(r) = reply
+            && let Ok(v) = r.body().deserialize::<zbus::OwnedVariant>()
             && let tablet_core::openvpn::Value::Str(s) = dbus::value(&v)
         {
             out.insert(idx, s);

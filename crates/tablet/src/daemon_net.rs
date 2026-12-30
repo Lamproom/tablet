@@ -29,13 +29,13 @@ pub struct NetHub {
     sampler: crate::driver::netlink::NetlinkSampler,
     lan_wake: Arc<(Mutex<bool>, Condvar)>,
     refresh_lock: Arc<Mutex<()>>,
+    details: Arc<DetailsHub>,
 }
 
 #[cfg(not(target_os = "linux"))]
 #[derive(Clone, Default)]
 pub struct NetHub {
     lan_wake: Arc<(Mutex<bool>, Condvar)>,
-    refresh_lock: Arc<Mutex<()>>,
 }
 
 impl NetHub {
@@ -67,102 +67,174 @@ impl NetHub {
         woken
     }
 
-    pub fn start_watcher(&self, d: Shared) {
+    /// Starts the reader of the services. Call it before the first refresh.
+    pub fn start_details(&self, d: Shared) {
         #[cfg(target_os = "linux")]
         {
-            let d2 = d.clone();
-            crate::driver::netlink::spawn_watcher(Arc::new(move || {
-                refresh_network(&d2);
-            }));
+            let hub = self.details.clone();
+            let _ = std::thread::Builder::new()
+                .name("net-details".into())
+                .spawn(move || hub.run(&d));
         }
         #[cfg(not(target_os = "linux"))]
         let _ = d;
     }
 
-    pub fn snapshot(&self, cfg: &Config, tunnels: &[&str]) -> Result<NetworkSnapshot> {
+    pub fn start_watcher(&self, d: Shared) {
         #[cfg(target_os = "linux")]
         {
-            let raw = self.sampler.snapshot(tunnels)?;
-            let mut links = raw.links;
-            let (resolver, wifi, networkd_up, netd_states) = match crate::driver::dbus::connect() {
-                Ok(conn) => {
-                    let res = crate::driver::resolved::summary(&conn);
-                    let netd = crate::driver::networkd::active(&conn);
-                    let states = if netd {
-                        crate::driver::networkd::link_states(&conn)
-                    } else {
-                        Default::default()
-                    };
-                    let wifi = crate::driver::wifi::read(
-                        &conn,
-                        &cfg.network.backend,
-                        raw.rfkill_wifi_blocked,
-                    );
-                    (res, wifi, netd, states)
-                }
-                Err(e) => {
-                    log!("tablet: system bus for network snapshot: {e:#}");
-                    (
-                        Default::default(),
-                        tablet_core::network::WifiState {
-                            backend: "none".into(),
-                            rfkill_blocked: raw.rfkill_wifi_blocked,
-                            ..Default::default()
-                        },
-                        false,
-                        Default::default(),
-                    )
-                }
-            };
-            for l in &mut links {
-                if let Some(st) = netd_states.get(&l.ifindex) {
-                    l.managed_by = if st == "unmanaged" {
-                        if wifi.backend != "none" && wifi.device.as_deref() == Some(l.name.as_str())
-                        {
-                            wifi.backend.clone()
-                        } else {
-                            "unmanaged".into()
-                        }
-                    } else {
-                        "networkd".into()
-                    };
-                } else if wifi.backend == "networkmanager" {
-                    l.managed_by = "networkmanager".into();
-                } else {
-                    l.managed_by = "kernel".into();
-                }
-            }
-            let backend = match (networkd_up, wifi.backend.as_str()) {
-                (true, "iwd") => "networkd+iwd",
-                (true, "networkmanager") => "networkd+nm",
-                (true, _) => "networkd",
-                (false, "networkmanager") => "networkmanager",
-                (false, "iwd") => "iwd",
-                _ => "netlink",
-            }
-            .to_string();
-            Ok(NetworkSnapshot {
-                backend,
-                online: raw.online,
-                seen_online: raw.online,
-                default_device: raw.default_device,
-                default_gateway: raw.default_gateway,
-                links,
-                routes: raw.routes,
-                resolver,
-                wifi,
-                lan: None,
-                portal_page: false,
-                egress_configured: !cfg.network.egress_url.is_empty(),
-                udev_dns_hook: std::path::Path::new(UDEV_DNS_HOOK).exists(),
-            })
+            crate::driver::netlink::spawn_watcher(Arc::new(move || {
+                refresh_soon(&d);
+            }));
         }
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (cfg, tunnels);
-            Ok(NetworkSnapshot::default())
+        let _ = d;
+    }
+}
+
+/// What the services know beyond the kernel: DNS, Wi-Fi and who manages
+/// each link. A field is `None` when its service did not answer, and what was
+/// known of it stays.
+#[cfg(target_os = "linux")]
+struct Details {
+    resolver: Option<tablet_core::network::ResolverSummary>,
+    wifi: Option<tablet_core::network::WifiState>,
+    networkd: bool,
+    managed: std::collections::HashMap<i32, String>,
+}
+
+/// The one reader of [`Details`]. A service that hangs takes its 5 seconds
+/// here, and never holds up what the kernel says.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct DetailsHub {
+    /// Reads asked for, and the newest one that is done.
+    turns: Mutex<(u64, u64)>,
+    cv: Condvar,
+}
+
+/// The least time between two reads of the services: containers coming and
+/// going change links many times a second.
+#[cfg(target_os = "linux")]
+const DETAILS_GAP: Duration = Duration::from_secs(1);
+
+/// How long a command waits for the services before it answers with what
+/// there is.
+#[cfg(target_os = "linux")]
+const DETAILS_WAIT: Duration = Duration::from_secs(4);
+
+#[cfg(target_os = "linux")]
+impl DetailsHub {
+    fn ask(&self) -> u64 {
+        let mut t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        t.0 += 1;
+        self.cv.notify_all();
+        t.0
+    }
+
+    fn wait(&self, turn: u64, timeout: Duration) {
+        let t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.cv.wait_timeout_while(t, timeout, |t| t.1 < turn);
+    }
+
+    fn run(&self, d: &Shared) {
+        let mut conn: Option<zbus::Connection> = None;
+        loop {
+            let turn = {
+                let t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+                self.cv
+                    .wait_while(t, |t| t.0 == t.1)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            };
+            let began = Instant::now();
+            if !conn.as_ref().is_some_and(crate::driver::dbus::bus_alive) {
+                conn = match crate::driver::dbus::connect() {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        log!("tablet: system bus for network snapshot: {e:#}");
+                        None
+                    }
+                };
+            }
+            if let Some(c) = &conn {
+                let details = read_details(d, c);
+                publish(d, |net| merge(net, details));
+            }
+            {
+                let mut t = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+                t.1 = turn;
+                self.cv.notify_all();
+            }
+            std::thread::sleep(DETAILS_GAP.saturating_sub(began.elapsed()));
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_details(d: &Shared, conn: &zbus::Connection) -> Details {
+    let (backend, names, default, blocked) = {
+        let st = d.lock();
+        let net = st.m.network();
+        (
+            st.m.cfg.network.backend.clone(),
+            net.links
+                .iter()
+                .map(|l| (l.ifindex, l.name.clone()))
+                .collect(),
+            net.default_link().map(|l| l.ifindex),
+            net.wifi.rfkill_blocked,
+        )
+    };
+    let resolver = crate::driver::resolved::summary(conn, &names, default);
+    let networkd = crate::driver::networkd::active(conn);
+    let managed = if networkd {
+        crate::driver::networkd::link_states(conn)
+    } else {
+        Default::default()
+    };
+    Details {
+        resolver,
+        wifi: crate::driver::wifi::read(conn, &backend, blocked),
+        networkd,
+        managed,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn merge(net: &mut NetworkSnapshot, d: Details) {
+    if let Some(r) = d.resolver {
+        net.resolver = r;
+    }
+    if let Some(w) = d.wifi {
+        let blocked = net.wifi.rfkill_blocked;
+        net.wifi = w;
+        net.wifi.rfkill_blocked = blocked;
+    }
+    let wifi = &net.wifi;
+    for l in &mut net.links {
+        l.managed_by = match d.managed.get(&l.ifindex).map(String::as_str) {
+            Some("unmanaged") => {
+                if wifi.backend != "none" && wifi.device.as_deref() == Some(l.name.as_str()) {
+                    wifi.backend.clone()
+                } else {
+                    "unmanaged".into()
+                }
+            }
+            Some(_) => "networkd".into(),
+            None if wifi.backend == "networkmanager" => "networkmanager".into(),
+            None => "kernel".into(),
+        };
+    }
+    net.backend = match (d.networkd, wifi.backend.as_str()) {
+        (true, "iwd") => "networkd+iwd",
+        (true, "networkmanager") => "networkd+nm",
+        (true, _) => "networkd",
+        (false, "networkmanager") => "networkmanager",
+        (false, "iwd") => "iwd",
+        _ => "netlink",
+    }
+    .to_string();
 }
 
 /// Folds active WireGuard links matching `[[profile]]` `wg` entries into an
@@ -177,6 +249,7 @@ pub fn fold_wireguard(_cfg: &Config, _links: &[tablet_core::network::LinkView]) 
     vec![]
 }
 
+#[cfg(target_os = "linux")]
 fn wg_link_states(cfg: &Config, net: &NetworkSnapshot) -> Vec<(String, bool)> {
     cfg.profiles
         .iter()
@@ -205,51 +278,104 @@ fn net_ctx(net: &NetworkSnapshot) -> NetCtx {
     )
 }
 
-pub fn refresh_network(d: &Shared) {
-    let (after_wg, before_wg, after_ctx, before_ctx) = {
-        let _guard = d.net.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (cfg, tunnels, before_ctx, before_wg) = {
-            let st = d.lock();
-            let cfg = st.m.cfg.clone();
-            let tunnels: Vec<String> =
-                st.m.snap
-                    .profiles
-                    .iter()
-                    .filter_map(|p| p.session.as_ref().map(|s| s.device.clone()))
-                    .filter(|dev| !dev.is_empty())
-                    .collect();
-            let net = st.m.network();
-            let before_ctx = net_ctx(net);
-            let before_wg = wg_link_states(&cfg, net);
-            (cfg, tunnels, before_ctx, before_wg)
-        };
-        let tunnel_refs: Vec<&str> = tunnels.iter().map(String::as_str).collect();
-        let net = match d.net.snapshot(&cfg, &tunnel_refs) {
-            Ok(n) => n,
-            Err(e) => {
-                log!("tablet: netlink snapshot: {e:#}");
-                return;
-            }
-        };
-        let after_ctx = net_ctx(&net);
-        let after_wg = wg_link_states(&cfg, &net);
-        {
-            let mut st = d.lock();
-            st.m.set_network(net, now());
-            if !st.m.network().portal_page {
-                st.portal_url = None;
-            }
-            refresh(d, &mut st);
+/// Changes the network the model has, and follows up on what that means: the
+/// WireGuard sessions are links, and a new network is checked.
+#[cfg(target_os = "linux")]
+fn publish(d: &Shared, change: impl FnOnce(&mut NetworkSnapshot)) {
+    let (wg_moved, moved) = {
+        let mut st = d.lock();
+        let cfg = st.m.cfg.clone();
+        let mut net = st.m.network().clone();
+        let (ctx, wg) = (net_ctx(&net), wg_link_states(&cfg, &net));
+        change(&mut net);
+        let after = net_ctx(&net);
+        let moved = after != ctx && after.0;
+        let wg_moved = wg_link_states(&cfg, &net) != wg;
+        st.m.set_network(net, now());
+        if !st.m.network().portal_page {
+            st.portal_url = None;
         }
-        (after_wg, before_wg, after_ctx, before_ctx)
+        refresh(d, &mut st);
+        (wg_moved, moved)
     };
-    if after_wg != before_wg {
+    if wg_moved {
         d.mark_all();
     }
-    if after_ctx != before_ctx && after_ctx.0 {
+    if moved {
         d.net.trigger_lan_check();
     }
 }
+
+/// The links and routes, from the kernel: it always answers, so losing the
+/// network shows at once whatever the services are doing.
+#[cfg(target_os = "linux")]
+fn refresh_kernel(d: &Shared) {
+    let _guard = d.net.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let tunnels: Vec<String> = d
+        .lock()
+        .m
+        .snap
+        .profiles
+        .iter()
+        .filter_map(|p| p.session.as_ref().map(|s| s.device.clone()))
+        .filter(|dev| !dev.is_empty())
+        .collect();
+    let tunnels: Vec<&str> = tunnels.iter().map(String::as_str).collect();
+    let raw = match d.net.sampler.snapshot(&tunnels) {
+        Ok(raw) => raw,
+        Err(e) => {
+            log!("tablet: netlink snapshot: {e:#}");
+            return;
+        }
+    };
+    let udev_dns_hook = std::path::Path::new(UDEV_DNS_HOOK).exists();
+    let egress_configured = !d.lock().m.cfg.network.egress_url.is_empty();
+    publish(d, |net| {
+        let managed: std::collections::HashMap<i32, String> = net
+            .links
+            .drain(..)
+            .map(|l| (l.ifindex, l.managed_by))
+            .collect();
+        net.links = raw.links;
+        for l in &mut net.links {
+            l.managed_by = managed
+                .get(&l.ifindex)
+                .cloned()
+                .unwrap_or_else(|| "kernel".into());
+        }
+        if net.backend.is_empty() {
+            net.backend = "netlink".into();
+            net.wifi.backend = "none".into();
+        }
+        net.wifi.rfkill_blocked = raw.rfkill_wifi_blocked;
+        net.routes = raw.routes;
+        net.online = raw.online;
+        net.default_device = raw.default_device;
+        net.default_gateway = raw.default_gateway;
+        net.udev_dns_hook = udev_dns_hook;
+        net.egress_configured = egress_configured;
+    });
+}
+
+/// Reads the network again: the kernel at once, the services in their own
+/// time.
+#[cfg(target_os = "linux")]
+fn refresh_soon(d: &Shared) {
+    refresh_kernel(d);
+    d.net.details.ask();
+}
+
+/// Reads the network again and waits for the services, as long as they
+/// answer in time.
+#[cfg(target_os = "linux")]
+pub fn refresh_network(d: &Shared) {
+    refresh_kernel(d);
+    let turn = d.net.details.ask();
+    d.net.details.wait(turn, DETAILS_WAIT);
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn refresh_network(_d: &Shared) {}
 
 pub fn run_lan_check(d: &Shared) {
     let (lan_probes, peers, portal_url, timeout, start_ctx) = {
@@ -369,10 +495,31 @@ pub fn wifi_scan(d: &Shared) -> Result<()> {
     let pref = d.lock().m.cfg.network.backend.clone();
     let conn = crate::driver::dbus::connect()?;
     crate::driver::wifi::scan(&conn, &pref)?;
-    std::thread::sleep(Duration::from_millis(600));
-    refresh_network(d);
+    // The call returns when the scan begins. What it finds comes in over
+    // the next seconds, so look again until the backend says it is done.
+    let d = d.clone();
+    std::thread::spawn(move || {
+        for n in 0..SCAN_LOOKS {
+            std::thread::sleep(Duration::from_secs(1));
+            refresh_network(&d);
+            // NetworkManager never says so, and an iwd scan takes a moment
+            // to be seen as one.
+            let done = {
+                let st = d.lock();
+                let wifi = &st.m.network().wifi;
+                wifi.backend == "iwd" && !wifi.scanning
+            };
+            if n >= 2 && done {
+                break;
+            }
+        }
+    });
     Ok(())
 }
+
+/// How many times, a second apart, a scan is looked at for what it found.
+#[cfg(target_os = "linux")]
+const SCAN_LOOKS: u32 = 10;
 
 #[cfg(not(target_os = "linux"))]
 pub fn wifi_scan(_d: &Shared) -> Result<()> {
