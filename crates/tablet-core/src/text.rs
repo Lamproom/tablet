@@ -152,6 +152,11 @@ impl Redactor {
 pub fn happened(what: &str) -> &str {
     match what {
         "signin" => "sign in",
+        "link_down" => "link down",
+        "link_up" => "link up",
+        "link_degraded" => "link degraded",
+        "portal" => "sign-in page",
+        "portal_cleared" => "online",
         w => w,
     }
 }

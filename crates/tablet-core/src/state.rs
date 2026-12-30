@@ -3216,7 +3216,11 @@ probes = ["git.corp.example.com:22", "wiki.corp.example.com"]
         m.refresh(5.0);
         // One that got its session is under way no more, and not cancelled.
         let second = begin(&mut m, 6.0);
-        sessions(&mut m, vec![session("/s/1", minor::CONN_CONNECTED, 6.0)], 7.0);
+        sessions(
+            &mut m,
+            vec![session("/s/1", minor::CONN_CONNECTED, 6.0)],
+            7.0,
+        );
         m.refresh(7.0);
         assert!(!m.starting("work", second));
         assert!(!m.cancelled("work", second));

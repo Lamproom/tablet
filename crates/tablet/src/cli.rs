@@ -1568,11 +1568,7 @@ fn history(count: usize, json: bool) -> Result<i32> {
         println!(
             "{:<18}{:<10}{:<14}{}",
             when(e.at, t),
-            if e.profile.is_empty() {
-                "openvpn3"
-            } else {
-                &e.profile
-            },
+            e.who(),
             tablet_core::text::happened(&e.what),
             e.detail
         );

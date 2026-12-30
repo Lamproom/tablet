@@ -153,12 +153,25 @@ pub struct Red {
 pub struct Entry {
     /// Unix seconds.
     pub at: f64,
-    /// The profile, or empty for openvpn3 itself.
+    /// The profile, or empty for openvpn3 itself and for the network.
     pub profile: String,
     /// `connected`, `reconnected`, `recovered`, `stale`, `reconnecting`,
-    /// `failed`, `dropped`, `disconnected`, `signin`, `broken`, `repaired`.
+    /// `failed`, `dropped`, `disconnected`, `signin`, `broken`, `repaired`,
+    /// or the network's `link_down`, `link_up`, `link_degraded`, `portal`,
+    /// `portal_cleared`.
     pub what: String,
     pub detail: String,
+}
+
+impl Entry {
+    /// Who it happened to.
+    pub fn who(&self) -> &str {
+        match (self.profile.as_str(), self.what.as_str()) {
+            ("", "broken" | "repaired") => "openvpn3",
+            ("", _) => "network",
+            (p, _) => p,
+        }
+    }
 }
 
 /// The history file's entries, oldest first. A line that cannot be read
@@ -223,6 +236,18 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_network_s_history_is_not_openvpn3_s() {
+        let e = |profile: &str, what: &str| Entry {
+            profile: profile.into(),
+            what: what.into(),
+            ..Entry::default()
+        };
+        assert_eq!(e("", "link_down").who(), "network");
+        assert_eq!(e("", "broken").who(), "openvpn3");
+        assert_eq!(e("work", "dropped").who(), "work");
+    }
 
     #[test]
     fn history_survives_a_bad_line() {

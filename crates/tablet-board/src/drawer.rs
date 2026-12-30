@@ -2707,23 +2707,18 @@ impl Board {
             }
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 7);
             let tone = match e.what.as_str() {
-                "recovered" | "repaired" => Status::Go,
+                "recovered" | "repaired" | "link_up" | "portal_cleared" => Status::Go,
                 "connected" | "reconnected" => Status::Frost,
-                "stale" => Status::Burn,
-                "failed" | "dropped" | "broken" => Status::Stop,
-                "reconnecting" | "signin" => Status::Caution,
+                "stale" | "portal" => Status::Burn,
+                "failed" | "dropped" | "broken" | "link_down" => Status::Stop,
+                "reconnecting" | "signin" | "link_degraded" => Status::Caution,
                 _ => Status::Idle,
             };
             let dot = kit::label(DOT, &["k-mark", kit::tone_class(Some(tone))]);
             dot.set_valign(gtk::Align::Center);
             row.append(&dot);
-            let who = if e.profile.is_empty() {
-                "openvpn3"
-            } else {
-                &e.profile
-            };
             let w = kit::label(
-                &format!("{who} {}", tablet_core::text::happened(&e.what)),
+                &format!("{} {}", e.who(), tablet_core::text::happened(&e.what)),
                 &["what", kit::tone_class(Some(tone))],
             );
             w.set_hexpand(true);
