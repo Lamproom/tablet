@@ -3,11 +3,14 @@
 
 use anyhow::{Result, anyhow};
 use std::collections::BTreeMap;
+use std::io::{Read, Seek};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use tablet_core::config::Config;
 use tablet_core::network::LinkKind;
 use tablet_core::openvpn::{Session, Status, minor};
+use tablet_core::paths;
 
 /// Builds synthetic `Session` entries for active WireGuard links matching
 /// configured `wg` profiles so probes, DNS checks, `why`, and `need` work
@@ -75,18 +78,57 @@ pub fn down(spec: &str) -> Result<()> {
 }
 
 fn run_ok(prog: &str, args: &[&str]) -> Result<()> {
-    let out = Command::new(prog)
+    // Its errors go to a file, not a pipe: what a `PostUp` leaves running holds
+    // a pipe open for good, and a daemon that goes would break it and kill
+    // `wg-quick` halfway, with its link still there.
+    let mut said = unnamed().ok();
+    let err = said.as_ref().and_then(|f| f.try_clone().ok());
+    let status = Command::new(prog)
         .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(err.map_or_else(Stdio::null, Stdio::from))
+        .status()
         .map_err(|e| anyhow!("{prog} failed to start: {e}"))?;
-    if out.status.success() {
+    if status.success() {
         return Ok(());
     }
-    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    Err(anyhow!(if err.is_empty() {
-        format!("{prog} exited with {}", out.status)
+    let mut out = vec![];
+    if let Some(f) = &mut said
+        && f.rewind().is_ok()
+    {
+        let _ = f.read_to_end(&mut out);
+    }
+    let why = String::from_utf8_lossy(&out).trim().to_string();
+    Err(anyhow!(if why.is_empty() {
+        format!("{prog} exited with {status}")
     } else {
-        err
+        why
     }))
+}
+
+/// A file of ours that has no name, so it is gone with whoever has it open.
+fn unnamed() -> std::io::Result<std::fs::File> {
+    let dir = paths::state_dir();
+    paths::private_dir(&dir)?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_TMPFILE)
+        .open(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_hook_leaves_running_is_not_waited_for() {
+        let start = std::time::Instant::now();
+        run_ok("sh", &["-c", "sleep 5 &"]).unwrap();
+        let e = run_ok("sh", &["-c", "sleep 5 & echo no >&2; exit 1"]).unwrap_err();
+        assert_eq!(e.to_string(), "no");
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    }
 }
