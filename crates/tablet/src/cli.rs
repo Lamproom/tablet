@@ -1176,7 +1176,8 @@ fn wifi_cmd(action: Option<&str>, arg: Option<&str>) -> Result<i32> {
                 println!(
                     "  {} {:<24} {:>4} dBm  {:<7} {:<7}{}",
                     if n.connected { "*" } else { " " },
-                    n.ssid,
+                    // Whoever is in range chose it.
+                    tablet_core::text::clean(&n.ssid),
                     n.rssi_dbm,
                     n.band,
                     n.security.label(),
