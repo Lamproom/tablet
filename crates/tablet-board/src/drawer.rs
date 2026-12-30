@@ -790,8 +790,8 @@ impl Board {
                     self.render();
                 }
             }
-            Msg::Error(e) => self.flash(&e, true),
-            Msg::Said(m) => self.flash(&m, false),
+            Msg::Error(e) => self.say(&e, true),
+            Msg::Said(m) => self.say(&m, false),
             Msg::Egress(ip) => {
                 if !self.drawer.is_open() || !self.egress_pending.get() {
                     return;
@@ -804,7 +804,7 @@ impl Board {
                 self.egress_pending.set(false);
                 if self.drawer.is_open() {
                     self.redraw_map();
-                    self.flash(&e, true);
+                    self.say(&e, true);
                 }
             }
             Msg::WhyResult { seq, report } => {
@@ -1358,11 +1358,17 @@ impl Board {
             .shoot(out.into(), Duration::from_millis(1200), app);
     }
 
-    /// Says what a command did, or why it could not, in the notice line. A
-    /// first press waiting for its second is forgotten.
+    /// Says what was just done in the notice line. A first press waiting for
+    /// its second is forgotten.
     fn flash(&self, text: &str, error: bool) {
         self.again.borrow_mut().reset();
         self.end_prompt();
+        self.say(text, error);
+    }
+
+    /// Says what a command did, or why it could not. It comes when it is
+    /// done, maybe between a first press and its second.
+    fn say(&self, text: &str, error: bool) {
         let (tone, lasts) = if error {
             (Tone::Error, ERROR_FOR)
         } else {
