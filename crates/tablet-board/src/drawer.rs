@@ -429,6 +429,10 @@ pub struct Board {
     /// A rebuild took the focused button away: Enter is nobody's until you
     /// move again, with an arrow or to a tab.
     unfocused: Cell<bool>,
+    /// Tab led out of a field or a form, or it went under the typing. A digit
+    /// typed next may still be meant for it, so only an arrow or a click on a
+    /// tab gives Enter back.
+    left_field: Cell<bool>,
     /// The profile whose reconnect was pressed once and takes a second press.
     again: RefCell<Again>,
     /// When that first press was.
@@ -551,6 +555,7 @@ impl Board {
             live: Cell::new(Liveness::default()),
             relinked: Cell::new(false),
             unfocused: Cell::new(false),
+            left_field: Cell::new(false),
             again: RefCell::new(Again::default()),
             first_press: Cell::new(None),
             since: RefCell::new(HashMap::new()),
@@ -601,6 +606,7 @@ impl Board {
         self.tabs.connect_selected(move |tab| {
             if let Some(d) = w.upgrade() {
                 d.set_tab(tab);
+                d.left_field.set(false);
                 d.unfocused.set(false);
             }
         });
@@ -639,6 +645,7 @@ impl Board {
         let w = Rc::downgrade(self);
         self.drawer.on_close(move |_| {
             if let Some(d) = w.upgrade() {
+                d.left_field.set(false);
                 d.unfocused.set(false);
                 d.again.borrow_mut().reset();
                 d.end_prompt();
@@ -1189,6 +1196,12 @@ impl Board {
         has_text || focus_in_list
     }
 
+    /// A form to join a network is on screen: Enter is its own.
+    fn wifi_form(&self) -> bool {
+        self.tab.get() == Tab::Wifi
+            && (self.wifi_hidden_open.get() || self.wifi_selected.borrow().is_some())
+    }
+
     /// There is something Esc leaves before it closes the drawer.
     fn nested(&self) -> bool {
         match self.tab.get() {
@@ -1206,6 +1219,7 @@ impl Board {
     /// Esc: out of a join form, then out of the filter, or out of the field
     /// for `why`.
     fn step_back(self: &Rc<Self>) {
+        self.left_field.set(false);
         if self.tab.get() == Tab::Wifi {
             if self.wifi_hidden_open.get() {
                 return self.toggle_hidden_wifi();
@@ -1473,16 +1487,21 @@ impl Board {
                 }
             };
             if let Some(t) = to {
-                self.set_tab(t);
                 // Straight out of a field, Enter may still be meant for it.
-                if !p.in_entry {
-                    self.unfocused.set(false);
+                if p.in_entry
+                    || self.wifi_form()
+                        && gtk::prelude::GtkWindowExt::focus(self.drawer.window()).is_some()
+                {
+                    self.left_field.set(true);
                 }
+                self.set_tab(t);
+                self.moved_by_key();
             }
             return glib::Propagation::Stop;
         }
         // While typing in any entry, let GTK keep Return, BackSpace/Delete repeats, and arrows.
         if p.in_entry {
+            self.left_field.set(false);
             // Held, it would go on into the next field, or submit again.
             if !p.fresh && matches!(p.key, gdk::Key::Return | gdk::Key::KP_Enter) {
                 return glib::Propagation::Stop;
@@ -1493,6 +1512,7 @@ impl Board {
             p.key,
             gdk::Key::Up | gdk::Key::Down | gdk::Key::Left | gdk::Key::Right
         ) {
+            self.left_field.set(false);
             self.unfocused.set(false);
             return glib::Propagation::Proceed;
         }
@@ -1510,10 +1530,8 @@ impl Board {
                 if p.yields_enter(self.drawer.window()) {
                     return glib::Propagation::Proceed;
                 }
-                let wifi_form = self.tab.get() == Tab::Wifi
-                    && (self.wifi_hidden_open.get() || self.wifi_selected.borrow().is_some());
                 if live
-                    && !wifi_form
+                    && !self.wifi_form()
                     && !self.unfocused.get()
                     && let Some(a) = view::primary(&s)
                     && self.settled(&primary_name(&a))
@@ -1535,11 +1553,19 @@ impl Board {
             gdk::Key::k if live => self.check(None),
             gdk::Key::w => {
                 self.set_tab(Tab::Wifi);
-                self.unfocused.set(false);
+                self.moved_by_key();
             }
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
+    }
+
+    /// Going to a tab gives Enter back, unless what was typed for a field may
+    /// have done it.
+    fn moved_by_key(&self) {
+        if !self.left_field.get() {
+            self.unfocused.set(false);
+        }
     }
 
     /// `r`: reconnects what is in trouble at once, and a tunnel that works
@@ -2092,9 +2118,11 @@ impl Board {
             }
         }
         let now_in_editable = in_editable();
-        if dropped_focused_form {
+        if dropped_focused_form || filter_at.is_some() && !now_in_editable {
+            // It went under the typing, which may go on.
             gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
             self.unfocused.set(true);
+            self.left_field.set(true);
         } else if let Some(name) = focused {
             // Back on the same button, or on none: never on its neighbor.
             if !now_in_editable {
@@ -2152,13 +2180,11 @@ impl Board {
             return;
         }
         // Wrapping key-cap pairs tailored to the active tab and form state.
-        let wifi_form = self.tab.get() == Tab::Wifi
-            && (self.wifi_hidden_open.get() || self.wifi_selected.borrow().is_some());
         let mut hints = match self.live.get().lost {
             Some(_) => vec![("1-6", "tabs"), ("Esc", "close")],
             None => view::hints_for_tab(s, self.tab.get().slug()),
         };
-        if wifi_form {
+        if self.wifi_form() {
             hints.retain(|(k, _)| *k != "Enter");
         }
         if self.nested()
@@ -3868,6 +3894,42 @@ mod tests {
             pump(40);
             assert!(board.focus_in_why(), "the letters became keys");
             board.handle(Msg::Up);
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(both.clone(), true)),
+            }));
+
+            // 5b. Tab out of a field: the digits of what is typed on go to
+            // tabs, and the Enter after them is not the primary action's.
+            let press = |key, in_entry| {
+                board.key(Press {
+                    key,
+                    code: 0,
+                    mods: gdk::ModifierType::empty(),
+                    fresh: true,
+                    in_entry,
+                })
+            };
+            press(gdk::Key::Tab, true);
+            press(gdk::Key::_1, false);
+            assert!(board.tab.get() == Tab::Now && board.unfocused.get());
+            press(gdk::Key::Down, false);
+            assert!(!board.unfocused.get());
+            // Out of a form's menu too, but not off a button in the list.
+            board.set_tab(Tab::Wifi);
+            board.toggle_hidden_wifi();
+            pump(30);
+            let form = board.wifi_hidden_form().unwrap().0;
+            assert!(form.child_focus(gtk::DirectionType::TabForward));
+            press(gdk::Key::Tab, false);
+            press(gdk::Key::_1, false);
+            assert!(board.tab.get() == Tab::Now && board.unfocused.get());
+            board.set_tab(Tab::Wifi);
+            press(gdk::Key::Escape, false);
+            assert!(!board.wifi_hidden_open());
+            let join = named(&board.content, "wifi:join:Lab-WPA3").unwrap();
+            assert!(join.grab_focus());
+            press(gdk::Key::_1, false);
+            assert!(!board.unfocused.get());
 
             // 6. All 6 tabs satisfy Rule 10 (<= 400px) and Rule 8 (>= 10.4px font floor)
             // even with long polkit DNS error, unresolved probe, 32-char SSID, and 2 tunnels.

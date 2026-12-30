@@ -585,7 +585,9 @@ headline (what it is and for how long) and buttons, and what the keys do.
 One button in the whole panel is the primary one, and it is what Enter does.
 A button whose action is under way is off and says so. After a rebuild the
 focus goes back to the same button or field, or nowhere; Enter then does
-nothing until you move again, with an arrow or to another tab.
+nothing until you move again, with an arrow or to another tab. After Tab out
+of a field or a form, or when it went while you typed, only an arrow or a
+click on a tab counts: the digits you type may still be meant for the field.
 
 When the daemon's stream ends, or no snapshot comes for 20 seconds, the chip
 says `offline`, a notice says when this is from, the clocks stop and the
