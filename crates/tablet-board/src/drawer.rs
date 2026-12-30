@@ -3819,6 +3819,24 @@ mod tests {
             let focus = gtk::prelude::GtkWindowExt::focus(board.drawer().window());
             assert!(focus.is_some_and(|w| w.is_ancestor(&pw)));
 
+            // 3c-ii. Activating pw_in while offline keeps passphrase and form intact.
+            board.handle(Msg::Lost);
+            pump(30);
+            board
+                .wifi_pw
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .emit_by_name::<()>("activate", &[]);
+            pump(30);
+            assert_eq!(board.wifi_selected().as_deref(), Some("Lab-WPA3"));
+            assert_eq!(board.wifi_pw.borrow().as_ref().unwrap().text(), "halfpass");
+            board.handle(Msg::Up);
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(both.clone(), true)),
+            }));
+            pump(30);
+
             // 3d. Hidden form stays open while scan list updates in place.
             board.set_wifi_filter_raw(String::new());
             board.set_wifi_selected(None);

@@ -509,6 +509,9 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
             let p_in = pw_in.downgrade();
             let a_chk = auto_chk.downgrade();
             Rc::new(move || {
+                if !bd.is_online() {
+                    return;
+                }
                 let (Some(s_in), Some(sec_in), Some(p_in), Some(a_chk)) = (
                     s_in.upgrade(),
                     sec_in.upgrade(),
@@ -839,6 +842,9 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                     let p_in = pw_in.downgrade();
                     let a_chk = auto_chk.downgrade();
                     Rc::new(move || {
+                        if !bd.is_online() {
+                            return;
+                        }
                         let passphrase = if need_pw {
                             p_in.upgrade().and_then(|p| {
                                 let raw = String::from(p.text());
@@ -1965,6 +1971,9 @@ pub fn checks_why_card(d: &Rc<Board>) -> gtk::Box {
         let bd = d.clone();
         let ew = entry.downgrade();
         Rc::new(move || {
+            if !bd.is_online() {
+                return;
+            }
             let Some(e) = ew.upgrade() else { return };
             let target = e.text().trim().to_string();
             if target.is_empty() {
