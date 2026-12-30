@@ -1007,14 +1007,14 @@ fn nm_connect(
         let root = zbus::ObjectPath::try_from("/")?;
         let cp = zbus::ObjectPath::try_from(conn_path.as_str())?;
         let dp = zbus::ObjectPath::try_from(dev_path.as_str())?;
-        zbus::block_on(conn.call_method(
+        let reply = zbus::block_on(conn.call_method(
             Some(owner.as_str()),
             NM_PATH,
             Some(NM_BUS),
             "ActivateConnection",
             &(cp, dp, root),
         ))?;
-        return Ok(());
+        return nm_joined(conn, &owner, ssid, reply.body().deserialize()?);
     }
     // Build in-memory NM settings dict; passphrase is never written by Tablet.
     let mut con_sec: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
@@ -1045,13 +1045,38 @@ fn nm_connect(
     }
     let root = zbus::ObjectPath::try_from("/")?;
     let dev = zbus::ObjectPath::try_from(dev_path.as_str())?;
-    zbus::block_on(conn.call_method(
+    let reply = zbus::block_on(conn.call_method(
         Some(owner.as_str()),
         NM_PATH,
         Some(NM_BUS),
         "AddAndActivateConnection",
         &(settings, dev, root),
     ))?;
+    let (_, active): (OwnedObjectPath, OwnedObjectPath) = reply.body().deserialize()?;
+    nm_joined(conn, &owner, ssid, active)
+}
+
+/// How long a join is waited for. One that takes longer may still succeed.
+const NM_JOIN_FOR: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// NetworkManager answers when a join begins, and says nothing when it fails:
+/// waits for what becomes of it, as iwd's `Connect` does.
+fn nm_joined(conn: &Connection, owner: &str, ssid: &str, active: OwnedObjectPath) -> Result<()> {
+    const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+    let began = std::time::Instant::now();
+    while began.elapsed() < NM_JOIN_FOR {
+        let p = nm_props(conn, owner, active.as_str(), ACTIVE)?;
+        // `NMActiveConnectionState`; one that failed is soon gone.
+        match p.get("State").and_then(Value::as_i64) {
+            Some(0 | 1) => std::thread::sleep(std::time::Duration::from_millis(250)),
+            Some(2) => return Ok(()),
+            _ => {
+                return Err(anyhow!(
+                    "NetworkManager could not join {ssid}: out of reach, or a wrong passphrase (forget it to give another)"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

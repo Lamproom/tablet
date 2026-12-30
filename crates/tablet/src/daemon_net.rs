@@ -599,7 +599,7 @@ pub fn wifi_connect(
     let pref = d.lock().m.cfg.network.backend.clone();
     // iwd's Connect blocks through association and DHCP (up to ~30s).
     let conn = crate::driver::dbus::connect_timeout(Duration::from_secs(25))?;
-    crate::driver::wifi::connect(
+    let done = crate::driver::wifi::connect(
         &conn,
         &pref,
         &ssid,
@@ -607,8 +607,10 @@ pub fn wifi_connect(
         security.as_deref(),
         hidden,
         auto_connect,
-    )?;
+    );
+    // Also after one that failed: NetworkManager has it saved by now.
     refresh_network(d);
+    done?;
     d.net.trigger_lan_check();
     Ok(format!("connecting to {ssid}"))
 }
