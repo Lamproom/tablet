@@ -14,7 +14,7 @@ use std::rc::Rc;
 use tablet_core::config::Config;
 use tablet_core::model::{Phase, Snapshot};
 use tablet_core::network::{
-    LinkKind, LinkView, PortalState, WifiNetwork, WifiSecurity, rssi_to_pct,
+    LinkCounters, LinkKind, LinkView, PortalState, WifiNetwork, WifiSecurity, rssi_to_pct,
 };
 use tablet_core::protocol::{Request, SecretString};
 use tablet_core::route::TraceReport;
@@ -1729,7 +1729,21 @@ pub fn checks_probe_matrix(s: &Snapshot, cfg: &Config) -> Option<gtk::Box> {
 }
 
 /// Structured PHY link counters card (`kit::kv` rows so nothing truncates).
-pub fn checks_counters_card(s: &Snapshot) -> Option<gtk::Box> {
+/// The counts are clocks: they move without a rebuild.
+pub fn checks_counters_card(d: &Rc<Board>, s: &Snapshot) -> Option<gtk::Box> {
+    fn traffic(c: &LinkCounters) -> String {
+        format!(
+            "{} / {}",
+            bytes(c.rx_bytes as f64),
+            bytes(c.tx_bytes as f64)
+        )
+    }
+    fn errors(c: &LinkCounters) -> String {
+        format!("{} / {}", c.rx_errors, c.tx_errors)
+    }
+    fn dropped(c: &LinkCounters) -> String {
+        format!("{} ({}/min)", c.rx_dropped, c.rx_dropped_per_min)
+    }
     let phys: Vec<_> = s
         .network
         .links
@@ -1740,7 +1754,7 @@ pub fn checks_counters_card(s: &Snapshot) -> Option<gtk::Box> {
         return None;
     }
     let c = kit::card(None, Emphasis::Quiet);
-    let badge = kit::badge("SYSFS", Some(Status::Idle));
+    let badge = kit::badge("KERNEL", Some(Status::Idle));
     c.append(&kit::heading(
         "PHY & LINK COUNTERS",
         Some(badge.upcast_ref()),
@@ -1754,34 +1768,42 @@ pub fn checks_counters_card(s: &Snapshot) -> Option<gtk::Box> {
             _ => l.oper.as_str().into(),
         };
         let err_total = l.counters.rx_errors + l.counters.tx_errors;
-        let drop_rate = l.counters.rx_dropped_per_min;
         let rows = [
             (
                 "Link / MTU",
                 format!("{spd} \u{b7} mtu {}", l.mtu),
                 l.degraded_speed.then_some(Status::Caution),
             ),
-            (
-                "RX / TX",
-                format!(
-                    "{} / {}",
-                    bytes(l.counters.rx_bytes as f64),
-                    bytes(l.counters.tx_bytes as f64)
-                ),
-                None,
-            ),
+            ("RX / TX", traffic(&l.counters), None),
             (
                 "Errors (rx/tx)",
-                format!("{} / {}", l.counters.rx_errors, l.counters.tx_errors),
+                errors(&l.counters),
                 (err_total > 0).then_some(Status::Stop),
             ),
             (
                 "RX dropped",
-                format!("{} ({drop_rate}/min)", l.counters.rx_dropped),
-                (drop_rate > 0).then_some(Status::Caution),
+                dropped(&l.counters),
+                (l.counters.rx_dropped_per_min > 0).then_some(Status::Caution),
             ),
         ];
-        c.append(&kit::kv(&rows));
+        let grid = kit::kv(&rows);
+        for (row, text) in [
+            (1, traffic as fn(&LinkCounters) -> String),
+            (2, errors),
+            (3, dropped),
+        ] {
+            if let Some(v) = grid
+                .child_at(1, row)
+                .and_then(|w| w.downcast::<gtk::Label>().ok())
+            {
+                let link = l.name.clone();
+                d.keep_current(&v, move |s| {
+                    let l = s.network.links.iter().find(|l| l.name == link)?;
+                    Some(text(&l.counters))
+                });
+            }
+        }
+        c.append(&grid);
     }
     Some(c)
 }

@@ -359,11 +359,17 @@ struct Traffic {
 }
 
 impl Traffic {
-    fn sample(&mut self, now: (u64, u64)) {
+    fn sample(&mut self, now: (u64, u64), at: f64) {
         if let Some((rx, tx)) = self.last {
+            // A rebuild ticks too, between two seconds.
+            let secs = at - self.at;
+            if (0.0..0.5).contains(&secs) {
+                return;
+            }
+            let secs = secs.max(1.0);
             let r = (
-                now.0.saturating_sub(rx) as f64,
-                now.1.saturating_sub(tx) as f64,
+                now.0.saturating_sub(rx) as f64 / secs,
+                now.1.saturating_sub(tx) as f64 / secs,
             );
             self.rates.push_back(r);
             while self.rates.len() > GRAPH_SECS {
@@ -371,7 +377,7 @@ impl Traffic {
             }
         }
         self.last = Some(now);
-        self.at = tablet_core::now();
+        self.at = at;
     }
 
     /// The busiest second.
@@ -819,6 +825,24 @@ impl Board {
         self.offer(name);
     }
 
+    /// Keeps a label's text up to date without a rebuild, every second.
+    pub(crate) fn keep_current(
+        self: &Rc<Self>,
+        label: &gtk::Label,
+        text: impl Fn(&Snapshot) -> Option<String> + 'static,
+    ) {
+        let me = Rc::downgrade(self);
+        let last = label.label().to_string();
+        self.tickers.borrow_mut().push(Ticker {
+            label: label.clone(),
+            text: Box::new(move |_| {
+                me.upgrade()
+                    .and_then(|d| d.snap.borrow().as_ref().and_then(&text))
+                    .unwrap_or_else(|| last.clone())
+            }),
+        });
+    }
+
     pub(crate) fn toggle_wifi_radio(self: &Rc<Self>, want: bool) -> bool {
         if !self.is_online() || !self.settled("wifi:radio") {
             return false;
@@ -1159,7 +1183,7 @@ impl Board {
                     let mut t = Traffic::default();
                     let mut rx_acc: u64 = 0;
                     let mut tx_acc: u64 = 0;
-                    t.sample((rx_acc, tx_acc));
+                    t.sample((rx_acc, tx_acc), tablet_core::now() - 37.0);
                     for i in 1..=36u64 {
                         let wave = ((i as f64 * 0.42).sin() * 0.5 + 0.5) * 4_200_000.0;
                         let burst = if i % 9 == 0 { 2_400_000.0 } else { 400_000.0 };
@@ -1167,7 +1191,7 @@ impl Board {
                         let tx = (rx / 4).saturating_add(180_000);
                         rx_acc += rx;
                         tx_acc += tx;
-                        t.sample((rx_acc, tx_acc));
+                        t.sample((rx_acc, tx_acc), tablet_core::now() - 37.0 + i as f64);
                     }
                     g.insert(dev.to_string(), t);
                 }
@@ -1525,6 +1549,7 @@ impl Board {
                 let _ = tx.send_blocking(Msg::Pong { seq, ok });
             });
         }
+        let now = tablet_core::now();
         let devices: Vec<String> = self
             .snap
             .borrow()
@@ -1541,7 +1566,7 @@ impl Board {
             let mut g = self.graphs.borrow_mut();
             for dev in &devices {
                 if let Some(b) = device_bytes(dev) {
-                    g.entry(dev.clone()).or_default().sample(b);
+                    g.entry(dev.clone()).or_default().sample(b, now);
                 }
             }
         }
@@ -2621,7 +2646,7 @@ impl Board {
             c.append(&wrapped("Nothing is connected. Checks run after a tunnel or link comes up, every couple of minutes, after a resume, and when you press k.", &["dim"]));
             target.append(&c);
         }
-        if let Some(counters) = crate::views::checks_counters_card(s) {
+        if let Some(counters) = crate::views::checks_counters_card(self, s) {
             target.append(&counters);
         }
         target.append(&crate::views::checks_resolved_card(s));
@@ -2815,17 +2840,23 @@ fn signature(s: &Snapshot, tab: Tab) -> String {
     for o in &mut s.others {
         o.stats.clear();
     }
-    // Live byte/packet counters and probe timings only need to trigger rebuilds on Checks.
-    if tab != Tab::Checks {
-        for l in &mut s.network.links {
-            l.counters = Default::default();
+    // Links' counters move all the time too. Checks colors the errors and the
+    // drops, and tickers show the numbers.
+    for l in &mut s.network.links {
+        let c = std::mem::take(&mut l.counters);
+        if tab == Tab::Checks {
+            l.counters.rx_errors = u64::from(c.rx_errors + c.tx_errors > 0);
+            l.counters.rx_dropped_per_min = u64::from(c.rx_dropped_per_min > 0);
         }
         if let Some(lan) = &mut s.network.lan {
             lan.at = 0.0;
             lan.portal_ms = None;
             lan.dns_ms = None;
-            for pr in &mut lan.probes {
-                pr.ms = 0;
+            // Now's chips and Map's LAN peers say how long each took.
+            if !matches!(tab, Tab::Now | Tab::Map) {
+                for pr in &mut lan.probes {
+                    pr.ms = 0;
+                }
             }
         }
         for p in &mut s.profiles {
@@ -2836,6 +2867,10 @@ fn signature(s: &Snapshot, tab: Tab) -> String {
                 }
             }
         }
+    }
+    if !matches!(tab, Tab::Now | Tab::Wifi) {
+        s.network.wifi.active_rssi = None;
+        s.network.wifi.active_rate_mbps = None;
     }
     if tab != Tab::Wifi {
         s.network.wifi.networks.clear();
@@ -2905,6 +2940,19 @@ mod tests {
     }
 
     #[test]
+    fn a_rebuild_between_two_seconds_is_not_a_second_of_traffic() {
+        let mut t = Traffic::default();
+        t.sample((0, 0), 100.0);
+        t.sample((1_000_000, 0), 101.0);
+        // render() ends in tick(): a snapshot right after the timer.
+        t.sample((1_000_000, 0), 101.02);
+        assert_eq!(t.latest().0, 1_000_000.0, "a rebuild drew 0 B/s");
+        // Closed and open again within the 5 seconds show() lets pass.
+        t.sample((5_000_000, 0), 105.0);
+        assert_eq!(t.latest().0, 1_000_000.0, "4 seconds counted as one");
+    }
+
+    #[test]
     fn a_failed_ping_is_not_the_last_one() {
         let mut l = Liveness::default();
         l.heard_now(100.0);
@@ -2925,6 +2973,57 @@ mod tests {
         assert!(l.lost.is_some());
         l.reconnected();
         assert!(l.heard_now(251.0));
+    }
+
+    #[test]
+    fn signature_follows_what_the_tab_shows() {
+        use tablet_core::{checks::Probe, network::LanCheck};
+        let mut a = Snapshot::default();
+        a.network.lan = Some(LanCheck {
+            probes: vec![Probe {
+                target: "nas.example.com:445".into(),
+                ok: true,
+                ms: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        a.network.wifi.active_rssi = Some(-50);
+        let mut b = a.clone();
+        b.network.lan.as_mut().unwrap().probes[0].ms = 480;
+        // Now's chips and Map's LAN peers say the milliseconds.
+        for tab in [Tab::Now, Tab::Map, Tab::Checks] {
+            assert_ne!(
+                signature(&a, tab),
+                signature(&b, tab),
+                "{tab:?} stays at 1 ms"
+            );
+        }
+        // Counters are clocks on every tab; a first error colors its row.
+        let mut link = tablet_core::network::LinkView {
+            name: "enp5s0".into(),
+            ..Default::default()
+        };
+        let mut d = a.clone();
+        d.network.links.push(link.clone());
+        link.counters.rx_bytes = 4096;
+        link.counters.rx_dropped = 7;
+        let mut e = a.clone();
+        e.network.links.push(link.clone());
+        link.counters.rx_errors = 1;
+        let mut f = a.clone();
+        f.network.links.push(link);
+        assert_eq!(signature(&d, Tab::Checks), signature(&e, Tab::Checks));
+        assert_ne!(signature(&e, Tab::Checks), signature(&f, Tab::Checks));
+        let mut c = a.clone();
+        c.network.wifi.active_rssi = Some(-51);
+        for tab in [Tab::Checks, Tab::Doctor, Tab::History] {
+            assert_eq!(
+                signature(&a, tab),
+                signature(&c, tab),
+                "{tab:?} rebuilt for nothing"
+            );
+        }
     }
 
     #[test]
