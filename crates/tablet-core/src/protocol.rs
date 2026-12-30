@@ -347,19 +347,27 @@ pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
 /// Sends one request and reads one reply, with the friendly error when the
 /// daemon is not running.
 pub fn request(req: &Request) -> Result<Reply> {
-    // These wait for openvpn3, probes or libraries; the rest is memory work.
+    // These wait for openvpn3, probes, a Wi-Fi service or libraries; the rest
+    // is memory work. Each may take longer than any one of what it waits for:
+    // giving up sooner calls a daemon hung that is only busy.
     let patience = match req {
         Request::Check { .. }
+        | Request::CheckNetwork
+        | Request::Why { .. }
         | Request::Connect { .. }
         | Request::Disconnect { .. }
         | Request::Reconnect { .. }
         | Request::Ack { .. }
         | Request::Answer { .. }
         | Request::Doctor => 90,
+        Request::WifiConnect { .. } => 45,
         Request::WifiScan
-        | Request::WifiConnect { .. }
-        | Request::CheckNetwork
-        | Request::Why { .. }
+        | Request::WifiPower { .. }
+        | Request::WifiDisconnect
+        | Request::WifiForget { .. }
+        | Request::WifiAutoConnect { .. }
+        | Request::LinkRenew { .. }
+        | Request::LinkReconfigure { .. }
         | Request::RevealEgress => 30,
         _ => 5,
     };
