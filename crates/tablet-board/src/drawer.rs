@@ -1982,6 +1982,22 @@ impl Board {
                 self.wifi_focus_form.set(true);
             }
         }
+        let filter_at = self
+            .wifi_filter_entry
+            .borrow()
+            .as_ref()
+            .filter(|_| self.focus_in_filter())
+            .map(|e| {
+                // Its own signal comes a moment after the last letter.
+                self.set_wifi_filter_raw(e.text().to_string());
+                e.position()
+            });
+        let why_at = self
+            .why_entry
+            .borrow()
+            .as_ref()
+            .filter(|_| self.focus_in_why())
+            .map(|e| e.position());
         let typing_hidden = focus_w
             .clone()
             .and_then(|w| w.downcast::<gtk::Text>().ok())
@@ -2032,12 +2048,25 @@ impl Board {
         if let Some(t) = typing_hidden.filter(|t| t.is_ancestor(&self.content)) {
             t.grab_focus_without_selecting();
         }
-        let now_in_editable =
+        let in_editable = || {
             gtk::prelude::GtkWindowExt::focus(self.drawer.window()).is_some_and(|w| {
                 w.is_ancestor(&self.content)
                     && (w.is::<gtk::Editable>()
                         || w.ancestor(gtk::Editable::static_type()).is_some())
-            });
+            })
+        };
+        // Unless a form that just opened has it.
+        if !in_editable() {
+            if let (Some(at), Some(e)) = (filter_at, self.wifi_filter_entry.borrow().as_ref()) {
+                e.grab_focus();
+                e.set_position(at);
+            }
+            if let (Some(at), Some(e)) = (why_at, self.why_entry.borrow().as_ref()) {
+                e.grab_focus();
+                e.set_position(at);
+            }
+        }
+        let now_in_editable = in_editable();
         if dropped_focused_form {
             gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
             self.unfocused.set(true);
@@ -3523,6 +3552,31 @@ mod tests {
                 "filter must keep focus with selected form open"
             );
 
+            // 3b-lost. The daemon goes and comes back: typing goes on in the
+            // filter, with the letters its signal has not told of yet, and
+            // the passphrase outlives that and a look at another tab.
+            board.wifi_pw.borrow().as_ref().unwrap().set_text("halfpass");
+            let fe = board.wifi_filter_entry.borrow().clone().unwrap();
+            fe.set_text("Lab-W");
+            fe.set_position(-1);
+            board.handle(Msg::Lost);
+            pump(30);
+            assert!(board.focus_in_filter(), "the letters became keys");
+            let fe = board.wifi_filter_entry.borrow().clone().unwrap();
+            assert_eq!((fe.text().as_str(), fe.position()), ("Lab-W", 5));
+            board.handle(Msg::Up);
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(both.clone(), true)),
+            }));
+            pump(30);
+            assert!(board.is_online() && board.focus_in_filter());
+            board.set_tab(Tab::Map);
+            pump(30);
+            board.set_tab(Tab::Wifi);
+            pump(30);
+            assert_eq!(board.wifi_pw.borrow().as_ref().unwrap().text(), "halfpass");
+            let fe = board.wifi_filter_entry.borrow().clone().unwrap();
+            assert!(fe.grab_focus());
 
             // 3b-post. Esc leaves the join form first, then the filter, and
             // only then would close.
@@ -3546,6 +3600,7 @@ mod tests {
             pump(30);
 
             // 3c. Half-typed passphrase and Auto-connect choice survive filter edit while AP remains visible.
+            let fe = board.wifi_filter_entry.borrow().clone().unwrap();
             board
                 .wifi_pw
                 .borrow()
@@ -3764,6 +3819,10 @@ mod tests {
                 has_label_text(board.content.upcast_ref(), "NEEDS ATTENTION"),
                 "Checks cards above `why` must refresh live even while why input has focus"
             );
+            board.handle(Msg::Lost);
+            pump(40);
+            assert!(board.focus_in_why(), "the letters became keys");
+            board.handle(Msg::Up);
 
             // 6. All 6 tabs satisfy Rule 10 (<= 400px) and Rule 8 (>= 10.4px font floor)
             // even with long polkit DNS error, unresolved probe, 32-char SSID, and 2 tunnels.

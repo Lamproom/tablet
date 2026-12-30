@@ -582,7 +582,7 @@ profile the lamp is about (under the name), the cards in order of trouble
 headline (what it is and for how long) and buttons, and what the keys do.
 One button in the whole panel is the primary one, and it is what Enter does.
 A button whose action is under way is off and says so. After a rebuild the
-focus goes back to the same button, or nowhere; Enter then does nothing until
+focus goes back to the same button or field, or nowhere; Enter then does nothing until
 you move again.
 
 When the daemon's stream ends, or no snapshot comes for 20 seconds, the chip
