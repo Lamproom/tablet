@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://github.com/Lamproom/tablet/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/tablet?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.6)-ebcb8b" alt="Early, version 0.6">
+  <img src="https://img.shields.io/badge/status-early%20(0.7)-ebcb8b" alt="Early, version 0.7">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -146,7 +146,7 @@ tablet doctor
 
 The polkit rule below is at `/usr/share/doc/lamproom-tablet-bin/polkit/50-tablet.rules`.
 
-Tablet is at 0.6. It runs on Linux with Wayland and drives
+Tablet is at 0.7. It runs on Linux with Wayland and drives
 [openvpn3-linux](https://github.com/OpenVPN/openvpn3-linux) (the client for
 OpenVPN's Access Server and CloudConnexa; on Arch it is the `openvpn3` AUR
 package). Under Hyprland the drawer opens at the icon you clicked; under sway
@@ -198,23 +198,24 @@ command that finds it gone starts it through systemd again),
 `systemctl --user enable --now tablet.service`. The package installs the
 unit; for a build in `~/.local/bin`, copy
 [`packaging/systemd/tablet.service`](packaging/systemd/tablet.service) to
-`~/.config/systemd/user/`, point `ExecStart` at `%h/.local/bin/tablet`, and
-`systemctl --user enable --now tablet.service`.
+`~/.config/systemd/user/` first and point `ExecStart` at
+`%h/.local/bin/tablet`.
 
 ## Waybar
 
 ```jsonc
 "custom/tablet": {
-  "exec": "~/.local/bin/tablet bar",
+  "exec": "tablet bar",
   "return-type": "json",
-  "on-click": "~/.local/bin/tablet toggle",
-  "on-click-right": "~/.local/bin/tablet toggle --tab checks",
-  "on-click-middle": "~/.local/bin/tablet check"
+  "on-click": "tablet toggle",
+  "on-click-right": "tablet toggle --tab checks",
+  "on-click-middle": "tablet check"
 }
 ```
 
 Put `"custom/tablet"` in one of your `modules-left`, `-center` or `-right`
-lists and reload waybar (`pkill -SIGUSR2 waybar`). A click opens the drawer,
+lists and reload waybar (`pkill -SIGUSR2 waybar`). Write
+`~/.local/bin/tablet` instead when it is there and not on waybar's `PATH`. A click opens the drawer,
 which has the buttons that fit the state; the click itself never connects or
 disconnects anything. A right-click opens it on the Checks tab and a
 middle-click checks now. The module's classes are the lamp's state: `off`,
@@ -325,8 +326,8 @@ tablet need work --reason "Nexus only answers on the VPN" -- ./mvnw verify
 
 tablet check   # every probe, the DNS and the counters, right now
 tablet status --json
-```
 tablet doctor --json   # {"ok": ..., "checks": [{"name", "level", "detail"}]}
+```
 
 `tablet need` never connects on its own: the request waits for you to press
 Connect in the drawer, which shows which program asked, the command, its

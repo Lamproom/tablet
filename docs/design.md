@@ -1,8 +1,9 @@
 # Tablet design
 
-Tablet is a VPN lamp for a Wayland bar, around openvpn3-linux. The bar shows
-one lamp for every profile; clicking it opens a drawer with each
-profile's state, its checks, openvpn3's health and what happened. This
+Tablet is the network and VPN lamp for a Wayland bar: Ethernet, Wi-Fi, routes
+and DNS, and the openvpn3 and WireGuard tunnels over them. The bar shows one
+lamp for all of it; clicking it opens a drawer with each profile's and link's
+state, the checks, openvpn3's health and what happened. This
 document is the reference for how it works and why. The README is the tour;
 this is the spec.
 
@@ -90,7 +91,6 @@ The daemon holds an exclusive lock (`flock` on Unix) on the lock file for its li
 with status 75, which `packaging/systemd/tablet.service` treats as success
 and does not restart.
 
-## Drivers
 A command that finds no daemon (`tablet bar` after an upgrade retired it, or
 `tablet restart`) asks systemd for it when `tablet.service` is enabled or
 running, and starts one itself only when it is not, or when systemd's does not
@@ -98,6 +98,7 @@ answer within 6 seconds. A daemon started by the bar is in the bar's control
 group and ends with it. `TABLET_RUNTIME_DIR` turns this off: a second copy is
 never the installed unit's.
 
+## Drivers
 
 The daemon talks to the VPN client through a driver: it lists and reads
 sessions, signals when they change (sessions came or went, one changed, a
@@ -368,14 +369,6 @@ any check that says it does not work, 4 seconds after a resume from suspend
 or comes back, when the config changes, and on `check`. A check of a session that is gone by the time it
 finishes, or of a connection before the one there is now, is thrown away.
 
-## Doctor
-
-`doctor::examine` lists the files in `doctor.binaries` (directories by
-their regular files), reads each one's ELF dynamic section for `DT_NEEDED`
-and `DT_RUNPATH`/`DT_RPATH` (`$ORIGIN` expanded) and looks for every needed
-library in those paths, the directories in `/etc/ld.so.conf` and its
-includes (a relative one is next to the file that has it), and the usual
-defaults, and then for what those libraries need. Only a library for the same
 ## The network
 
 Netlink says when a link, an address or a route changes. The daemon then
@@ -405,6 +398,14 @@ up about the network: Roundhouse holds its own alerts for link speed and a
 missing route back while Tablet runs and shows them, which it reads from the
 lamp (`down`, or `degraded` with the word `lan` or `link`).
 
+## Doctor
+
+`doctor::examine` lists the files in `doctor.binaries` (directories by
+their regular files), reads each one's ELF dynamic section for `DT_NEEDED`
+and `DT_RUNPATH`/`DT_RPATH` (`$ORIGIN` expanded) and looks for every needed
+library in those paths, the directories in `/etc/ld.so.conf` and its
+includes (a relative one is next to the file that has it), and the usual
+defaults, and then for what those libraries need. Only a library for the same
 machine counts. Any library found nowhere makes openvpn3 **broken**; one this
 user may not read counts as there.
 
@@ -417,12 +418,12 @@ digits and dashes are believed.
 They do not break anything new, so they only show in the drawer and
 `tablet doctor`.
 
-The daemon runs the doctor at start, whenever `/etc/ld.so.cache` changes
 `tablet doctor` prints a line per check, with `ok`, `info`, `warn` (worth a
 look, and Tablet works) or `fail`, and exits 1 when one failed; `--json` gives
 the same as `{"ok", "checks": [{"name", "level", "detail"}]}`. With Gantry
 running, a Waybar config that does not mention Tablet is not a failure.
 
+The daemon runs the doctor at start, whenever `/etc/ld.so.cache` changes
 (checked once a minute; package managers run `ldconfig` after installing
 libraries), before a connect while openvpn3 is broken, after a repair and
 on `doctor`. A connect while it is still broken fails at once with the
@@ -738,6 +739,7 @@ renames on save does.
 | <kbd>r</kbd> | Reconnect the profile the lamp is about; one that is up or on its way takes a second press |
 | <kbd>k</kbd> | Check now |
 | <kbd>w</kbd> | Jump to the Wi-Fi tab |
+| <kbd>/</kbd> | Focus the filter, on the Wi-Fi tab |
 | <kbd>Tab</kbd>, <kbd>Shift</kbd>+<kbd>Tab</kbd> | Next and previous tab |
 | <kbd>1</kbd> to <kbd>6</kbd> | Now, Wi-Fi, Map, Checks, Doctor, History |
 | Arrows | Move among the buttons; Enter is then the focused one's, and nobody's once that is gone |
@@ -749,4 +751,3 @@ never move the focus; letters never act with Ctrl, Alt or Super held, and a
 held letter acts once. Nothing is focused when the drawer opens. Every
 button can be clicked, and reached with the arrows. The footer lists the
 keys that do something right now.
-| <kbd>/</kbd> | Focus the filter, on the Wi-Fi tab |
