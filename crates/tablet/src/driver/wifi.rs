@@ -923,6 +923,7 @@ fn nm_read(conn: &Connection, known: &mut NmKnown) -> Result<WifiState> {
 fn nm_set_power(conn: &Connection, enabled: bool) -> Result<()> {
     let owner =
         dbus::owner(conn, NM_BUS)?.ok_or_else(|| anyhow!("NetworkManager is not running"))?;
+    nm_ask();
     zbus::block_on(conn.call_method(
         Some(owner.as_str()),
         NM_PATH,
@@ -1049,6 +1050,7 @@ fn nm_connect(
         let root = zbus::ObjectPath::try_from("/")?;
         let cp = zbus::ObjectPath::try_from(conn_path.as_str())?;
         let dp = zbus::ObjectPath::try_from(dev_path.as_str())?;
+        let asked = nm_ask();
         let reply = zbus::block_on(conn.call_method(
             Some(owner.as_str()),
             NM_PATH,
@@ -1056,7 +1058,7 @@ fn nm_connect(
             "ActivateConnection",
             &(cp, dp, root),
         ))?;
-        return nm_joined(conn, &owner, ssid, reply.body().deserialize()?);
+        return nm_joined(conn, &owner, ssid, reply.body().deserialize()?, asked);
     }
     // Build in-memory NM settings dict; passphrase is never written by Tablet.
     let mut con_sec: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
@@ -1087,6 +1089,7 @@ fn nm_connect(
     }
     let root = zbus::ObjectPath::try_from("/")?;
     let dev = zbus::ObjectPath::try_from(dev_path.as_str())?;
+    let asked = nm_ask();
     let reply = zbus::block_on(conn.call_method(
         Some(owner.as_str()),
         NM_PATH,
@@ -1095,7 +1098,15 @@ fn nm_connect(
         &(settings, dev, root),
     ))?;
     let (_, active): (OwnedObjectPath, OwnedObjectPath) = reply.body().deserialize()?;
-    nm_joined(conn, &owner, ssid, active)
+    nm_joined(conn, &owner, ssid, active, asked)
+}
+
+/// How often this Wi-Fi was told where to be. A join that is not the last
+/// thing asked for has not failed: it was given up.
+static NM_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn nm_ask() -> u64 {
+    NM_ASKED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
 }
 
 /// How long a join is waited for. One that takes longer may still succeed.
@@ -1103,7 +1114,13 @@ const NM_JOIN_FOR: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// NetworkManager answers when a join begins, and says nothing when it fails:
 /// waits for what becomes of it, as iwd's `Connect` does.
-fn nm_joined(conn: &Connection, owner: &str, ssid: &str, active: OwnedObjectPath) -> Result<()> {
+fn nm_joined(
+    conn: &Connection,
+    owner: &str,
+    ssid: &str,
+    active: OwnedObjectPath,
+    asked: u64,
+) -> Result<()> {
     const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
     let began = std::time::Instant::now();
     while began.elapsed() < NM_JOIN_FOR {
@@ -1112,6 +1129,11 @@ fn nm_joined(conn: &Connection, owner: &str, ssid: &str, active: OwnedObjectPath
         match p.get("State").and_then(Value::as_i64) {
             Some(0 | 1) => std::thread::sleep(std::time::Duration::from_millis(250)),
             Some(2) => return Ok(()),
+            _ if NM_ASKED.load(std::sync::atomic::Ordering::Acquire) != asked => {
+                return Err(anyhow!(
+                    "gave up joining {ssid}: something else was asked for"
+                ));
+            }
             _ => {
                 return Err(anyhow!(
                     "NetworkManager could not join {ssid}: out of reach, or a wrong passphrase (forget it to give another)"
@@ -1126,6 +1148,7 @@ fn nm_disconnect(conn: &Connection) -> Result<()> {
     let owner =
         dbus::owner(conn, NM_BUS)?.ok_or_else(|| anyhow!("NetworkManager is not running"))?;
     let (dev_path, _) = nm_wifi_device(conn, &owner, &mut Default::default())?;
+    nm_ask();
     zbus::block_on(conn.call_method(
         Some(owner.as_str()),
         dev_path.as_str(),
