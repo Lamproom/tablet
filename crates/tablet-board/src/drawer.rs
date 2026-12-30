@@ -1862,7 +1862,7 @@ impl Board {
         );
         // Always keep agent requests up to date even while a Wi-Fi form or
         // filter entry is active so requests are never hidden behind a form.
-        let ask_sig = serde_json::to_string(&s.asks).unwrap_or_default();
+        let ask_sig = ask_signature(&s);
         let mut ask_changed = false;
         if *self.built_ask.borrow() != ask_sig {
             ask_changed = true;
@@ -3149,6 +3149,12 @@ fn traffic(s: &tablet_core::openvpn::Session) -> String {
     )
 }
 
+/// What the request card shows: the requests, and the portal in their way.
+fn ask_signature(s: &Snapshot) -> String {
+    let asks = serde_json::to_string(&s.asks).unwrap_or_default();
+    format!("{asks}{}", !s.asks.is_empty() && s.network.is_captive())
+}
+
 /// What the current tab shows, without the clock: when this is unchanged,
 /// the tab is not rebuilt (tickers keep the times moving).
 fn signature(s: &Snapshot, tab: Tab) -> String {
@@ -3358,6 +3364,22 @@ mod tests {
                 "{tab:?} rebuilt for nothing"
             );
         }
+    }
+
+    #[test]
+    fn a_request_card_follows_the_portal_in_its_way() {
+        use tablet_core::network::{LanCheck, PortalState};
+        let mut a = Snapshot::default();
+        a.asks.push(Default::default());
+        a.network.lan = Some(LanCheck {
+            portal: PortalState::Captive {
+                portal_host: "portal.example.com".into(),
+            },
+            ..Default::default()
+        });
+        let mut b = a.clone();
+        b.network.lan.as_mut().unwrap().portal = PortalState::Clear;
+        assert_ne!(ask_signature(&a), ask_signature(&b));
     }
 
     #[test]
