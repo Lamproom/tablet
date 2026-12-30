@@ -398,6 +398,9 @@ fn carry_out(d: &Shared, st: &mut State, effects: Vec<Effect>) {
                 st.resolved.insert(id, r);
                 d.cv.notify_all();
             }
+            // `launch_wg` takes a cancelled one down itself, once `wg-quick`
+            // is done with it.
+            Effect::End(path) if path.starts_with("wg:") => {}
             Effect::End(path) => {
                 let d = d.clone();
                 std::thread::spawn(move || {
@@ -567,7 +570,7 @@ fn clock_secs(clock: libc::clockid_t) -> f64 {
 }
 
 /// The model's clock: seconds that stand still while the machine sleeps.
-fn mono() -> f64 {
+pub(crate) fn mono() -> f64 {
     clocks().1
 }
 
@@ -1123,6 +1126,18 @@ fn launch_wg(d: &Shared, profile: &str, wg: &str, only_if_off: bool) -> Result<(
     let up = wireguard::up(wg);
     look();
     let mut st = d.lock();
+    if st.m.cancelled(profile, id) {
+        if up.is_ok() {
+            // It may have been seen by now, and its going is what you asked.
+            st.m.stopping(profile, mono());
+            drop(st);
+            if let Err(e) = wireguard::down(wg) {
+                log!("tablet: {profile}: taking down a cancelled connect: {e:#}");
+            }
+            look();
+        }
+        return Err(anyhow!("connecting {profile} was cancelled"));
+    }
     let there = !st.m.paths_of(profile).is_empty();
     let failed = match up {
         Err(e) => Some(format!("{e:#}")),
@@ -1178,15 +1193,20 @@ fn spawn_start(d: &Shared, profile: &str, id: u64, launch: Launch) -> Result<()>
         std::thread::spawn(move || follow(out, &name, &servers, &last, &done));
     }
     let child = Arc::new(Mutex::new(child));
+    let running = Running {
+        id,
+        child: child.clone(),
+    };
     {
         let mut st = d.lock();
-        st.children.insert(
-            profile.to_string(),
-            Running {
-                id,
-                child: child.clone(),
-            },
-        );
+        if !st.m.starting(profile, id) {
+            // Cancelled since the last look, by someone who found no child
+            // to stop.
+            drop(st);
+            stop_child(&running);
+            return Err(anyhow!("connecting {profile} was cancelled"));
+        }
+        st.children.insert(profile.to_string(), running);
     }
     log!(
         "tablet: {profile}: {program} session-start --config {}",
