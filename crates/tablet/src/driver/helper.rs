@@ -494,7 +494,14 @@ mod mac {
         // one that has run, and kills it when its contents are others.
         let new = format!("{INSTALLED}.new");
         let _ = std::fs::remove_file(&new);
-        std::fs::copy(&exe, &new)?;
+        // Not `fs::copy`: on macOS root's copy still belongs to whoever has
+        // the original, and they could change what root runs.
+        let mut to = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&new)?;
+        std::io::copy(&mut std::fs::File::open(&exe)?, &mut to)?;
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
         std::fs::rename(&new, INSTALLED)?;
         let plist = format!(

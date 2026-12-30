@@ -134,8 +134,9 @@ How openvpn is started is the platform's:
   openvpn without the user being an administrator; a profile outside
   OpenVPN's config folders needs membership of "OpenVPN Administrators".
 - **macOS**: Tablet's root helper. `sudo tablet helper install` copies the
-  binary to `/Library/PrivilegedHelperTools/tablet-helper` and has launchd
-  run `tablet-helper helper serve` as root on `/var/run/tablet-helper.sock`.
+  binary to `/Library/PrivilegedHelperTools/tablet-helper`, as root's own
+  file, and has launchd run `tablet-helper helper serve` as root on
+  `/var/run/tablet-helper.sock`.
   It takes a profile, a port and a password (never openvpn's arguments),
   and starts openvpn (Homebrew's or MacPorts') only for a profile owned by
   whoever asked, writable by nobody else, and holding only directives on the
