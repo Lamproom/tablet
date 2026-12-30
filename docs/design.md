@@ -137,9 +137,15 @@ How openvpn is started is the platform's:
   run `tablet-helper helper serve` as root on `/var/run/tablet-helper.sock`.
   It takes a profile, a port and a password (never openvpn's arguments),
   and starts openvpn (Homebrew's or MacPorts') only for a profile owned by
-  whoever asked, writable by nobody else, with no directive that runs a
-  program, loads a library or reads a named file as root (key material must
-  be inline), and with `--script-security 1` after it.
+  whoever asked, writable by nobody else, and holding only directives on the
+  helper's list: ones that run no program, load no library and open no file
+  as root (key material must be inline). A line openvpn could read another
+  way is refused. openvpn is given root's own copy of the text that was
+  checked, so an edit in between changes nothing, and `--script-security 1`
+  comes after it. An upgrade does not replace the installed helper: run
+  `sudo tablet helper install` again. Homebrew's openvpn belongs to whoever
+  installed Homebrew, so with it the helper is no barrier against that
+  person.
 - **Linux**: only for tests. `TABLET_DRIVER=management` picks this driver
   and `TABLET_OPENVPN` names the program to start;
   `tools/e2e-management.sh` runs the daemon, bar and CLI against
