@@ -228,9 +228,8 @@ impl NetlinkSampler {
             parse_nl_addrs(&dump_request(&fd, RTM_GETADDR, libc::AF_UNSPEC as u8, 2)?);
         let mut nl_routes: Vec<NlRoute> =
             parse_nl_routes(&dump_request(&fd, RTM_GETROUTE, libc::AF_INET as u8, 3)?);
-        if let Ok(v6) = dump_request(&fd, RTM_GETROUTE, libc::AF_INET6 as u8, 4) {
-            nl_routes.extend(parse_nl_routes(&v6));
-        }
+        let v6 = dump_request(&fd, RTM_GETROUTE, libc::AF_INET6 as u8, 4)?;
+        nl_routes.extend(parse_nl_routes(&v6));
 
         let mut names_by_idx: BTreeMap<i32, String> = BTreeMap::new();
         for l in &nl_links {
