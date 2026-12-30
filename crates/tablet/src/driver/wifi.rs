@@ -766,6 +766,17 @@ fn nm_ap(p: &Props) -> Option<(&[u8], WifiSecurity)> {
     (!ssid.is_empty()).then_some((ssid, sec))
 }
 
+/// Which of the access points of one name a join is for: one that asks for
+/// the passphrase there is, else any that is not open.
+fn nm_pick(
+    found: Vec<(Vec<u8>, WifiSecurity)>,
+    passphrase: bool,
+) -> Option<(Vec<u8>, WifiSecurity)> {
+    found
+        .into_iter()
+        .min_by_key(|(_, s)| (passphrase && !s.asks(), *s == WifiSecurity::Open))
+}
+
 fn nm_access_points(conn: &Connection, owner: &str, dev: &str) -> Result<Vec<OwnedObjectPath>> {
     Ok(
         nm_call(conn, owner, dev, NM_WIRELESS, "GetAllAccessPoints", &())?
@@ -827,7 +838,8 @@ fn nm_read(conn: &Connection, known: &mut NmKnown) -> Result<WifiState> {
     known
         .aps
         .retain(|k, _| paths.iter().any(|p| p.as_str() == k));
-    let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
+    // An open twin is a network of its own, not another access point of yours.
+    let mut by_ssid: HashMap<(String, bool), WifiNetwork> = HashMap::new();
     for ap in paths {
         // The one in use has a signal of its own between scans.
         if ap.as_str() == active_ap || !known.aps.contains_key(ap.as_str()) {
@@ -864,11 +876,12 @@ fn nm_read(conn: &Connection, known: &mut NmKnown) -> Result<WifiState> {
             hidden: false,
             portal: false,
         };
-        match by_ssid.get(&ssid) {
+        let key = (ssid, security == WifiSecurity::Open);
+        match by_ssid.get(&key) {
             Some(prev)
                 if prev.connected || (!entry.connected && prev.rssi_dbm >= entry.rssi_dbm) => {}
             _ => {
-                by_ssid.insert(ssid, entry);
+                by_ssid.insert(key, entry);
             }
         }
     }
@@ -924,16 +937,19 @@ fn nm_connect(
     // the air says it whole.
     let mut raw_ssid = ssid.as_bytes().to_vec();
     if !hidden && (resolved_sec.is_none() || ssid.contains('\u{fffd}')) {
+        let mut found = vec![];
         for ap in nm_access_points(conn, &owner, &dev_path)? {
             let p = nm_props(conn, &owner, ap.as_str(), NM_AP)?;
             if let Some((name, sec)) = nm_ap(&p)
                 && String::from_utf8_lossy(name) == ssid
                 && resolved_sec.is_none_or(|s| s == sec)
             {
-                raw_ssid = name.to_vec();
-                resolved_sec = Some(sec);
-                break;
+                found.push((name.to_vec(), sec));
             }
+        }
+        if let Some((name, sec)) = nm_pick(found, passphrase.is_some()) {
+            raw_ssid = name;
+            resolved_sec = Some(sec);
         }
     }
     let saved = nm_saved_connections(conn, &owner, &mut Default::default())?;
@@ -1134,5 +1150,21 @@ mod tests {
         assert_eq!(found(&objs, None).as_deref(), Some("/b_psk"));
         objs.insert(path("/a_open"), net("Home", "open", true));
         assert_eq!(found(&objs, None).as_deref(), Some("/a_open"), "the saved");
+    }
+
+    /// The one NetworkManager listed first was joined: an open twin, without
+    /// the passphrase that was given.
+    #[test]
+    fn an_open_twin_is_last_on_networkmanager_too() {
+        use WifiSecurity::*;
+        let pick = |all: &[WifiSecurity], pw| {
+            let found = all.iter().map(|s| (b"Home".to_vec(), *s)).collect();
+            nm_pick(found, pw).map(|(_, s)| s)
+        };
+        assert_eq!(pick(&[Open, Wpa2], true), Some(Wpa2));
+        assert_eq!(pick(&[Open, Wpa2], false), Some(Wpa2));
+        assert_eq!(pick(&[Open, Enterprise, Wpa3], true), Some(Wpa3));
+        assert_eq!(pick(&[Open], true), Some(Open));
+        assert_eq!(pick(&[], true), None);
     }
 }
