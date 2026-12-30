@@ -1474,7 +1474,9 @@ impl Board {
     fn key(self: &Rc<Self>, p: Press) -> glib::Propagation {
         let nav = p.nav(NavKeys {
             tabs: self.tabs.count(),
-            filter: self.tab.get() == Tab::Wifi && self.wifi_filter_entry.borrow().is_some(),
+            filter: !self.left_field.get()
+                && self.tab.get() == Tab::Wifi
+                && self.wifi_filter_entry.borrow().is_some(),
             nested: self.nested(),
             ..NavKeys::default()
         });
@@ -1568,7 +1570,7 @@ impl Board {
             }
             gdk::Key::r if live && !self.left_field.get() => self.reconnect_key(&s),
             gdk::Key::k if live && !self.left_field.get() => self.check(None),
-            gdk::Key::w => {
+            gdk::Key::w if !self.left_field.get() => {
                 self.set_tab(Tab::Wifi);
                 self.moved_by_key();
                 self.sync_footer();
@@ -2218,7 +2220,7 @@ impl Board {
             hints.retain(|(k, _)| *k != "Enter");
         }
         if self.left_field.get() {
-            hints.retain(|(k, _)| !matches!(*k, "n" | "r" | "k"));
+            hints.retain(|(k, _)| !matches!(*k, "n" | "r" | "k" | "w" | "/"));
         }
         if self.nested()
             && let Some(esc) = hints.iter_mut().find(|(k, _)| *k == "Esc")
@@ -3968,10 +3970,28 @@ mod tests {
                 assert!(
                     hints
                         .iter()
-                        .all(|(k, _)| !matches!(*k, "Enter" | "n" | "r" | "k")),
+                        .all(|(k, _)| !matches!(*k, "Enter" | "n" | "r" | "k" | "w" | "/")),
                     "hints should omit disarmed keys: {hints:?}"
                 );
             }
+            press(gdk::Key::w, false);
+            assert!(
+                board.tab.get() == Tab::Now,
+                "w must not switch tabs while left_field is set"
+            );
+            press(gdk::Key::_2, false);
+            assert!(board.tab.get() == Tab::Wifi && board.left_field.get());
+            assert!(
+                board.last_hints.borrow().iter().all(|(k, _)| *k != "/"),
+                "hints should omit / while left_field is set: {:?}",
+                board.last_hints.borrow()
+            );
+            press(gdk::Key::slash, false);
+            assert!(
+                !board.focus_in_filter(),
+                "/ must not focus filter while left_field is set"
+            );
+            press(gdk::Key::_1, false);
             press(gdk::Key::Down, false);
             assert!(!board.unfocused.get() && !board.left_field.get());
             assert!(
