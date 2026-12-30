@@ -1068,8 +1068,10 @@ impl Model {
             && !self.link_down_notified
             && now - since >= NOTICE_SETTLE_SECS
         {
-            self.link_down_notified = true;
-            if self.cfg.network.notify && cooled(&self.last_notice, "link_down", wall) {
+            // Too soon after the last one: said once it has lasted that long.
+            let due = cooled(&self.last_notice, "link_down", wall);
+            self.link_down_notified = due;
+            if self.cfg.network.notify && due {
                 self.last_notice.insert("link_down".into(), wall);
                 effects.push(Effect::Notify(NoticeEvent {
                     summary: "Network down".into(),
@@ -1083,8 +1085,9 @@ impl Model {
             && !self.degraded_notified
             && now - since >= NOTICE_SETTLE_SECS
         {
-            self.degraded_notified = true;
-            if self.cfg.network.notify && cooled(&self.last_notice, "link_degraded", wall) {
+            let due = cooled(&self.last_notice, "link_degraded", wall);
+            self.degraded_notified = due;
+            if self.cfg.network.notify && due {
                 self.last_notice.insert("link_degraded".into(), wall);
                 effects.push(Effect::Notify(NoticeEvent {
                     summary: "Link speed degraded".into(),
@@ -3859,6 +3862,29 @@ ovpn = "/home/user/beta.ovpn"
         scan(&mut m, vec![], 3.0);
         assert_eq!(phase(&m), Phase::Dropped);
         assert!(!why(&m).contains("openvpn3"), "{}", why(&m));
+    }
+
+    #[test]
+    fn a_second_outage_that_lasts_is_told() {
+        let net = |online: bool| crate::network::NetworkSnapshot {
+            online,
+            default_device: online.then(|| "eth0".into()),
+            ..Default::default()
+        };
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        m.set_network(net(true), 0.0);
+        m.set_network(net(false), 10.0);
+        assert_eq!(notified(&m.refresh(14.0)), vec!["Network down"]);
+        m.set_network(net(true), 20.0);
+        m.refresh(20.0);
+        m.set_network(net(false), 30.0);
+        let mut said = vec![];
+        for t in 7..100 {
+            if m.has_timers() {
+                said.extend(notified(&m.refresh(t as f64 * 5.0)));
+            }
+        }
+        assert_eq!(said, vec!["Network down"], "down for eight minutes");
     }
 
     #[test]
