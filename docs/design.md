@@ -414,7 +414,9 @@ tunnel yet. `wg-quick` cannot be stopped halfway, so what a cancelled connect
 brings up is taken down after it: until then that link is nobody's tunnel,
 and a new connect of the same profile waits. A reconnect that is cancelled
 while the old link goes brings nothing up. It is done when `wg-quick` itself
-is: what a `PostUp` leaves running is not waited for.
+is: what a `PostUp` leaves running is not waited for. Of what it says when it
+fails, the commands it ran and the values `wg` quotes (the server, or a key in
+a line it cannot read) are left out.
 
 A captive portal is over once a check gets the answer that says so. A check
 that fails, or gets something else, clears nothing.

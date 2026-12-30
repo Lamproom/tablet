@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use tablet_core::config::Config;
 use tablet_core::network::LinkKind;
 use tablet_core::openvpn::{Session, Status, minor};
-use tablet_core::paths;
+use tablet_core::{paths, text};
 
 /// Builds synthetic `Session` entries for active WireGuard links matching
 /// configured `wg` profiles so probes, DNS checks, `why`, and `need` work
@@ -99,7 +99,7 @@ fn run_ok(prog: &str, args: &[&str]) -> Result<()> {
     {
         let _ = f.read_to_end(&mut out);
     }
-    let why = String::from_utf8_lossy(&out).trim().to_string();
+    let why = reason(&String::from_utf8_lossy(&out));
     Err(anyhow!(if why.is_empty() {
         format!("{prog} exited with {status}")
     } else {
@@ -119,9 +119,53 @@ fn unnamed() -> std::io::Result<std::fs::File> {
         .open(dir)
 }
 
+/// Why `wg-quick` failed, from what it said, for the history and the bar:
+/// without the commands it ran, and without the values `wg` quotes, which
+/// may be the server or a private key.
+fn reason(out: &str) -> String {
+    let mut said: Vec<String> = vec![];
+    for l in out.lines() {
+        let l = text::clean(l);
+        let l = match l.split_once(": `") {
+            Some((what, _)) if !l.starts_with("wg-quick: ") => what,
+            _ => &l,
+        };
+        let l = text::hide_servers(&text::redact(l), &[]);
+        if !l.is_empty() && !l.starts_with("[#]") && said.last() != Some(&l) {
+            said.push(l);
+        }
+    }
+    said[said.len().saturating_sub(3)..].join("; ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_says_why_and_no_secret() {
+        let around = |what: &str| {
+            reason(&format!(
+                "[#] ip link add dev wg0 type wireguard\n[#] wg addconf wg0 /dev/fd/63\n\
+                 {what}\nConfiguration parsing error\n[#] ip link delete dev wg0"
+            ))
+        };
+        assert_eq!(
+            around("Line unrecognized: `PrivatKey=c2VjcmV0'"),
+            "Line unrecognized; Configuration parsing error"
+        );
+        assert_eq!(
+            around(
+                "Try again: `vpn.example.com:51820'. Trying again in 1.00 seconds...\n\
+                 Try again: `vpn.example.com:51820'"
+            ),
+            "Try again; Configuration parsing error"
+        );
+        assert_eq!(
+            reason("wg-quick: `wg0' already exists"),
+            "wg-quick: `wg0' already exists"
+        );
+    }
 
     #[test]
     fn what_a_hook_leaves_running_is_not_waited_for() {
