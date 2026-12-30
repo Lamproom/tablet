@@ -7,7 +7,7 @@ real one does) and plays a session: a web sign-in, then connected, with
 byte counts, until `signal SIGTERM`. Never opens a tunnel.
 
 FAKE_OPENVPN2_MODE: `signin` (default: AUTH_PENDING with a WEB_AUTH page
-for 1 s, then connected), `plain` (straight to connected) or `refuse` (the
+for 1 s, then connected; `slow-signin` waits 6 s), `plain` (straight to connected) or `refuse` (the
 server refuses the sign-in and openvpn exits).
 """
 import os
@@ -59,10 +59,10 @@ def play():
         set_state("EXITING", "auth-failure")
         finish()
         return
-    if mode == "signin":
+    if mode in ("signin", "slow-signin"):
         set_state("AUTH_PENDING", "timeout 300")
         send(">INFOMSG:WEB_AUTH::https://vpn.example.com/auth/fake")
-        time.sleep(1.0)
+        time.sleep(6.0 if mode == "slow-signin" else 1.0)
     set_state("GET_CONFIG")
     set_state("ASSIGN_IP", "", "10.8.0.6")
     set_state("CONNECTED", "SUCCESS", "10.8.0.6", "203.0.113.10", "1194")
@@ -80,6 +80,14 @@ def finish():
     os._exit(0)
 
 
+def lines(f):
+    """A client that hangs up, however rudely, is gone and no more."""
+    try:
+        yield from f
+    except OSError:
+        pass
+
+
 def serve(c):
     global client
     c.sendall(b"ENTER PASSWORD:")
@@ -94,7 +102,7 @@ def serve(c):
     send(">INFO:OpenVPN Management Interface Version 5 -- type 'help' for more info")
     if state["held"]:
         send(">HOLD:Waiting for hold release:0")
-    for line in f:
+    for line in lines(f):
         cmd = line.strip().split()
         if not cmd:
             continue
@@ -128,5 +136,10 @@ s.listen(4)
 threading.Thread(target=play, daemon=True).start()
 while True:
     c, _ = s.accept()
-    serve(c)
+    try:
+        serve(c)
+    except OSError:
+        pass
+    with lock:
+        client = None
     c.close()

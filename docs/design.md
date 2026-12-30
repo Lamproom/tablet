@@ -105,8 +105,9 @@ later) through its management interface (ruled 2026-12-01).
 The start command is Tablet itself, `tablet openvpn-start <ovpn> <seconds>
 <opener>`. It picks a free port on 127.0.0.1 and a random password, writes
 the password (mode 0600) and a note of the session (`sessions/<port>.json`:
-the profile's file, the port, the password, when, the server) to the state
-directory, and has openvpn started with `--config <ovpn> --management
+the profile's file, the port, the password, when, the server, and
+`starting` until it is connected) to the state directory, and has openvpn
+started with `--config <ovpn> --management
 127.0.0.1 <port> <pwfile> --management-hold --management-query-passwords
 --auth-retry none --setenv IV_SSO openurl,webauth,crtext --push-peer-info`.
 It signs in to the management port, asks for `state on all`, releases the
@@ -142,7 +143,11 @@ status codes (CONNECTED, RECONNECTING, AUTH_PENDING as the web sign-in,
 EXITING as ended, or failed after a refusal or a `>FATAL:`), and the byte
 counts and reconnects its counters, so the rest of Tablet reads one kind of
 session. The management interface takes one client at a time, so the
-daemon reads a session only once its start command is done. A session's
+daemon reads a session only once its start command is done: that command
+holds a lock on `sessions/<port>.lock` while it runs. A note still marked
+`starting` whose lock is free belongs to a start that was cancelled or killed
+(during the web sign-in, say), and the daemon ends its openvpn with `signal
+SIGTERM` instead of leaving it to connect by itself. A session's
 path is `mgmt:<port>`; `signal SIGTERM` disconnects it. When its openvpn is
 gone the session and its note go too. The tunnel's DNS is not read or set
 on Windows and macOS yet (`link_dns` says so), and the device name is not

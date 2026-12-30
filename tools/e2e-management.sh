@@ -100,4 +100,17 @@ expect "a note of it is kept" 'ls "$TABLET_STATE_DIR"/sessions/*.json'
 expect "disconnect ends it" '[[ $(phase) == off ]]' 12
 expect "and the note goes" '! ls "$TABLET_STATE_DIR"/sessions/*.json'
 
+# Cancelled while the sign-in page is open: its openvpn goes with it, and
+# never brings up a tunnel nobody sees. The daemon's children read its
+# environment, so the slow sign-in needs a daemon of its own.
+ask_daemon '{"cmd":"quit"}' > /dev/null
+export FAKE_OPENVPN2_MODE=slow-signin
+"$tablet" restart > /dev/null
+: > "$root/opened"
+"$tablet" connect work > "$root/connect.out" 2>&1 || fail "connect: $(cat "$root/connect.out")"
+expect "a slow sign-in is waited for" 'grep -q auth/fake "$root/opened"'
+"$tablet" disconnect work > "$root/dis.out" 2>&1 || fail "cancel: $(cat "$root/dis.out")"
+expect "cancelling a sign-in ends its openvpn" '! pgrep -f "fake-openvpn2.py.*$root"' 5
+expect "and leaves nothing behind" '[[ -z $(ls "$TABLET_STATE_DIR/sessions") && $(phase) == off ]]'
+
 echo "e2e (management): $passed checks passed"

@@ -45,6 +45,11 @@ pub struct Note {
     pub created: f64,
     /// The server, from the profile's first `remote`.
     pub server: String,
+    /// The start command still has it. It holds [`lock_file`] for as long as
+    /// it runs, so a note that says this with the lock free is of a start
+    /// that was cancelled or killed, and its openvpn is to end.
+    #[serde(default)]
+    pub starting: bool,
 }
 
 impl Note {
@@ -71,7 +76,45 @@ fn note_file(port: u16) -> PathBuf {
     notes_dir().join(format!("{port}.json"))
 }
 
+/// Held by the start command while it runs; the system lets go of it however
+/// that ends.
+fn lock_file(port: u16) -> PathBuf {
+    notes_dir().join(format!("{port}.lock"))
+}
+
+/// Nobody runs the start this note is of any more.
+fn abandoned(note: &Note) -> bool {
+    note.starting
+        && match std::fs::File::open(lock_file(note.port)) {
+            Ok(f) => f.try_lock().is_ok(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+}
+
+/// How long an openvpn whose start was cancelled may take to open its port.
+/// Until it is told to go it waits (`--management-hold`), so one that never
+/// does has nothing up.
+const ORPHAN_FOR: f64 = 20.0;
+
+/// Ends the openvpn of a start that was cancelled: it would go on with the
+/// sign-in, and bring up a tunnel nobody follows.
+fn end_orphan(note: &Note) {
+    let told = Link::open(note.port, &note.password).and_then(|mut l| {
+        l.send("signal SIGTERM")?;
+        // Until it hangs up, or says no more: closing first could lose it.
+        while l.line()?.is_some_and(|s| !s.is_empty()) {}
+        Ok(())
+    });
+    match told {
+        Ok(()) => log!("tablet: ended the openvpn of a cancelled start"),
+        Err(_) if tablet_core::now() - note.created < ORPHAN_FOR => return,
+        Err(e) => log!("tablet: the openvpn of a cancelled start: {e:#}"),
+    }
+    forget(note.port);
+}
+
 fn forget(port: u16) {
+    let _ = std::fs::remove_file(lock_file(port));
     let _ = std::fs::remove_file(note_file(port));
     let _ = std::fs::remove_file(notes_dir().join(format!("{port}.pw")));
 }
@@ -241,6 +284,12 @@ impl Driver for Management {
                     }
                     let (lives, sink) = (lives.clone(), sink.clone());
                     let port = note.port;
+                    if note.starting {
+                        if abandoned(&note) {
+                            following.insert(port, std::thread::spawn(move || end_orphan(&note)));
+                        }
+                        continue;
+                    }
                     following.insert(port, std::thread::spawn(move || follow(note, lives, sink)));
                 }
                 std::thread::sleep(Duration::from_secs(1));
@@ -389,13 +438,16 @@ pub fn start(ovpn: &Path, timeout: Duration, opener: &str) -> Result<i32> {
     std::fs::create_dir_all(&dir)?;
     tablet_core::paths::private_dir(&dir)?;
     let port = free_port()?;
-    let note = Note {
+    let mut note = Note {
         ovpn: ovpn.to_string_lossy().into_owned(),
         port,
         password: password(),
         created: tablet_core::now(),
         server,
+        starting: true,
     };
+    let held = std::fs::File::create(lock_file(port))?;
+    held.lock()?;
     let pw_file = dir.join(format!("{port}.pw"));
     write_private(&pw_file, &format!("{}\n", note.password))?;
     struct PortGuard(Option<u16>);
@@ -407,6 +459,9 @@ pub fn start(ovpn: &Path, timeout: Duration, opener: &str) -> Result<i32> {
         }
     }
     let mut guard = PortGuard(Some(port));
+    // Before openvpn runs, so whatever becomes of this process, the daemon
+    // knows of it.
+    write_private(&note_file(port), &serde_json::to_string(&note)?)?;
     launch(&ovpn, port, &note.password, &pw_file)?;
     println!(
         "started openvpn for {} (management port {port})",
@@ -458,8 +513,10 @@ pub fn start(ovpn: &Path, timeout: Duration, opener: &str) -> Result<i32> {
         }
         match live.status.kind() {
             Kind::Connected => {
-                // Only publish the note once start() is done with the port:
-                // OpenVPN's management interface serves one client at a time.
+                // Only hand the session over once start() is done with the
+                // port: OpenVPN's management interface serves one client at
+                // a time.
+                note.starting = false;
                 if let Err(e) = write_private(&note_file(port), &serde_json::to_string(&note)?) {
                     let _ = link.send("signal SIGTERM");
                     return Err(e);
