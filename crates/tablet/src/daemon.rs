@@ -1181,37 +1181,42 @@ fn launch_wg(d: &Shared, profile: &str, wg: &str, only_if_off: bool) -> Result<(
     static LAUNCH: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
     let launch = lock(&LAUNCH).entry(profile.into()).or_default().clone();
     let _turn = lock(&launch);
-    let had = {
-        let mut st = d.lock();
-        if st.m.cancelled(profile, id) {
-            st.m.undone(profile);
-            return Err(anyhow!("connecting {profile} was cancelled"));
+    let cancelled = || Err(anyhow!("connecting {profile} was cancelled"));
+    let taken_back = |st: &mut State| {
+        st.m.undone(profile);
+        if !st.m.paths_of(profile).is_empty() {
+            // It would not go, so it is what there is to show.
+            st.m.refused(profile);
         }
-        st.m.its_turn(profile, id);
+        refresh(d, st);
+        cancelled()
+    };
+    let had = {
+        let st = d.lock();
+        if st.m.cancelled(profile, id) && !st.m.undoing(profile) {
+            // A newer connect went first: what there is, is that one's.
+            return cancelled();
+        }
         !st.m.paths_of(profile).is_empty()
     };
     if had {
         if let Err(e) = wireguard::down(wg) {
-            log!("tablet: {profile}: wireguard down before reconnect: {e:#}");
+            log!("tablet: {profile}: taking the link down: {e:#}");
         }
         look();
+    }
+    {
         let mut st = d.lock();
-        if !st.m.paths_of(profile).is_empty() {
-            // It would not go, so it is what there is to show.
-            st.m.refused(profile);
-            refresh(d, &mut st);
+        if st.m.cancelled(profile, id) {
+            return taken_back(&mut st);
         }
+        st.m.undone(profile);
     }
     let up = wireguard::up(wg);
     look();
     let mut st = d.lock();
     if st.m.cancelled(profile, id) {
         if up.is_ok() {
-            // It may have been seen by now, and its going is what you asked.
-            // A newer connect that waits for that is not cancelled with it.
-            if !st.m.connecting(profile) {
-                st.m.stopping(profile, mono());
-            }
             drop(st);
             if let Err(e) = wireguard::down(wg) {
                 log!("tablet: {profile}: taking down a cancelled connect: {e:#}");
@@ -1219,8 +1224,7 @@ fn launch_wg(d: &Shared, profile: &str, wg: &str, only_if_off: bool) -> Result<(
             look();
             st = d.lock();
         }
-        st.m.undone(profile);
-        return Err(anyhow!("connecting {profile} was cancelled"));
+        return taken_back(&mut st);
     }
     let there = !st.m.paths_of(profile).is_empty();
     let failed = match up {
@@ -1230,9 +1234,15 @@ fn launch_wg(d: &Shared, profile: &str, wg: &str, only_if_off: bool) -> Result<(
     };
     if let Some(why) = failed {
         st.m.start_failed(profile, id, why.clone());
+        if there {
+            // It was up already and would not go, so it is what there is.
+            st.m.refused(profile);
+        }
         refresh(d, &mut st);
         return Err(anyhow!(why));
     }
+    st.m.brought_up(profile, id);
+    refresh(d, &mut st);
     Ok(())
 }
 
@@ -1522,8 +1532,13 @@ fn disconnect(d: &Shared, what: Ending) -> Result<String> {
             );
         }
         for n in names {
-            let paths = st.m.paths_of(&n);
+            let mut paths = st.m.paths_of(&n);
             let was_starting = st.m.stopping(&n, mono());
+            if st.m.undoing(&n) {
+                // `launch_wg` takes down what it was at, once `wg-quick` is
+                // done with it.
+                paths.retain(|p| !p.starts_with("wg:"));
+            }
             children.extend(st.children.remove(&n));
             if was_starting {
                 cancelled.push(n.clone());

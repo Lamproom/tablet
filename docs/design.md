@@ -405,23 +405,26 @@ passphrase is not joined without one, which NetworkManager would save as an
 open one. A join is waited for up to 25 seconds, and one that fails says so.
 
 WireGuard links come from the kernel, so they are followed also when
-openvpn3's sessions cannot be read. Bringing one up or down shows as
-`starting` while it runs, and a failure keeps its own words. `wg-quick`
-cannot be stopped halfway, so what a cancelled connect brings up is taken
-down after it: until then that link is nobody's tunnel, and a new connect of
-the same profile waits.
+openvpn3's sessions cannot be read. A connect shows as `starting` until
+`wg-quick` is done, however long that takes, and a failure keeps its own
+words: a link that is up before its routes, DNS and `PostUp` are is not a
+tunnel yet. `wg-quick` cannot be stopped halfway, so what a cancelled connect
+brings up is taken down after it: until then that link is nobody's tunnel,
+and a new connect of the same profile waits. A reconnect that is cancelled
+while the old link goes brings nothing up.
 
 A captive portal is over once a check gets the answer that says so. A check
 that fails, or gets something else, clears nothing.
 
-**Notifications** (`network.notify`): no network and a slow link once they
-have lasted, a portal, stale, dropped, failed and an agent's request. What
-comes and goes by itself (the first three and stale) is told once a minute at
-most; every drop, failure and request is told. The portal and the request have an Open button (and a click on the notification
-does the same), which opens the drawer on Now. Tablet is the one that speaks
-up about the network: Roundhouse holds its own alerts for link speed and a
-missing route back while Tablet runs and shows them, which it reads from the
-lamp (`down`, or `degraded` with the word `lan` or `link`).
+**Notifications** (`network.notify`): no network and a slow link once they have
+lasted, a portal, stale, dropped, failed and an agent's request. What comes and
+goes by itself (the first three and stale) is told once a minute at most; every
+drop, failure and request is told. The portal and the request have an Open
+button (and a click on the notification does the same), which opens the drawer
+on Now. Tablet is the one that speaks up about the network: Roundhouse holds
+its own alerts for link speed and a missing route back while Tablet runs and
+shows them, which it reads from the lamp (`down`, or `degraded` with the word
+`lan` or `link`).
 
 ## Doctor
 
