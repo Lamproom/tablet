@@ -1,5 +1,7 @@
 # Optional: starts the Tablet daemon with the graphical session. Without it,
-# `tablet bar` starts the daemon the first time waybar runs it.
+# `tablet bar` starts the daemon the first time the bar runs it. With it,
+# `tablet bar` and `tablet restart` start the daemon through this unit, so it
+# never ends up as a child of the bar.
 #
 #   systemctl --user enable --now tablet.service
 #
@@ -8,7 +10,7 @@
 # ExecStart=%h/.local/bin/tablet daemon.
 
 [Unit]
-Description=Tablet: the VPN lamp for waybar
+Description=Tablet: the network and VPN lamp for the bar
 Documentation=https://github.com/Lamproom/tablet
 PartOf=graphical-session.target
 After=graphical-session.target

@@ -21,9 +21,9 @@ _tablet() {
         need) COMPREPLY=($(compgen -W "--reason --timeout -- $(_tablet_profiles)" -- "$cur")) ;;
         toggle | show) COMPREPLY=($(compgen -W "--tab --center now wifi map checks doctor history" -- "$cur")) ;;
         status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
-        history) COMPREPLY=($(compgen -W "--count" -- "$cur")) ;;
+        history) COMPREPLY=($(compgen -W "--count --json" -- "$cur")) ;;
         restart) COMPREPLY=($(compgen -W "--force" -- "$cur")) ;;
-        doctor) COMPREPLY=($(compgen -W "--repair" -- "$cur")) ;;
+        doctor) COMPREPLY=($(compgen -W "--repair --json" -- "$cur")) ;;
     esac
 }
 

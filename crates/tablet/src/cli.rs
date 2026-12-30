@@ -40,8 +40,10 @@ Usage:
                                     connected, asking you on the bar first
                                     (exit 75 when it is not)
   tablet status [--json]            every profile, link, Wi-Fi and session
-  tablet history [--count <n>]      what happened, newest first
-  tablet doctor [--repair]          check openvpn3, backends, DNS, polkit and bar
+  tablet history [--count <n>] [--json]
+                                    what happened, newest first
+  tablet doctor [--repair] [--json]
+                                    check openvpn3, backends, DNS, polkit and bar
   tablet toggle [--tab <name>] [--center]
                                     open or close the drawer from the clicked icon
                                     (tab: now, wifi, map, checks, doctor, history)
@@ -116,8 +118,11 @@ const SPECS: &[Spec] = &[
     spec(&["wifi"], 2),
     spec(&["portal"], 0),
     with_flags(spec(&["status"], 0), &["--json"]),
-    with_valued(spec(&["history"], 0), &["--count", "-n"]),
-    with_flags(spec(&["doctor"], 0), &["--repair"]),
+    with_valued(
+        with_flags(spec(&["history"], 0), &["--json"]),
+        &["--count", "-n"],
+    ),
+    with_flags(spec(&["doctor"], 0), &["--repair", "--json"]),
 ];
 
 /// The drawer's tabs, for `--tab`.
@@ -331,9 +336,9 @@ pub fn run(args: &[String]) -> Result<i32> {
                     Err(_) => return Ok(misused(name, &format!("`{n}` is not a number"))),
                 },
             };
-            history(count)
+            history(count, a.flag("--json"))
         }
-        "doctor" => doctor(a.flag("--repair")),
+        "doctor" => doctor(a.flag("--repair"), a.flag("--json")),
         other => Err(anyhow!("`{other}` is not wired up")),
     }
 }
@@ -419,6 +424,9 @@ fn outcome(p: &ProfileView) -> Option<(String, i32)> {
     if p.usable {
         return Some((format!("{} is connected", p.name), 0));
     }
+    if let Some(why) = &p.blocked {
+        return Some((format!("{} is connected, but {why}", p.name), VPN_DOWN));
+    }
     matches!(
         p.phase,
         Phase::Failed | Phase::Dropped | Phase::Stale | Phase::Off
@@ -500,7 +508,9 @@ fn restart(force: bool) -> Result<i32> {
         }
         kill_daemon()?;
     }
-    start_daemon()?;
+    if !start_unit() {
+        start_daemon()?;
+    }
     println!("tablet: daemon restarted; the drawer starts on the next click");
     Ok(0)
 }
@@ -515,7 +525,35 @@ fn ensure_daemon() -> Result<Option<std::process::Child>> {
             return Ok(None);
         }
     }
+    if start_unit() {
+        return Ok(None);
+    }
     start_daemon().map(Some)
+}
+
+const UNIT: &str = "tablet.service";
+
+/// Has systemd start the daemon, when that is its job (the unit is enabled),
+/// and waits for it to answer. A daemon started from here instead would live
+/// in the caller's control group and die with it: Gantry's or waybar's when
+/// `tablet bar` finds the daemon gone, as it does after every upgrade. False
+/// when it is not systemd's, or systemd could not.
+fn start_unit() -> bool {
+    // A dev build's daemon is never the installed one.
+    if std::env::var_os("TABLET_RUNTIME_DIR").is_some_and(|d| !d.is_empty())
+        || !bar_anchor::systemd::owns(UNIT)
+        || !bar_anchor::systemd::start(UNIT)
+    {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        if daemon_answers() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 fn daemon_answers() -> bool {
@@ -1482,7 +1520,7 @@ fn need(args: &[String]) -> Result<i32> {
         };
         if let Some(e) = r.error {
             eprintln!(
-                "tablet: {profile} is not connected ({e}). The command needs the VPN, so it did not run."
+                "tablet: cannot use {profile}: {e}. The command needs the VPN, so it did not run."
             );
             return Ok(VPN_DOWN);
         }
@@ -1514,9 +1552,14 @@ fn unknown_profile(s: &Snapshot, name: &str) -> String {
     }
 }
 
-fn history(count: usize) -> Result<i32> {
+fn history(count: usize, json: bool) -> Result<i32> {
     let bytes = std::fs::read(paths::history_file()).unwrap_or_default();
     let entries = tablet_core::model::read_history(&bytes);
+    if json {
+        let newest: Vec<_> = entries.iter().rev().take(count).collect();
+        println!("{}", serde_json::to_string_pretty(&newest)?);
+        return Ok(0);
+    }
     if entries.is_empty() {
         println!("Nothing has happened yet.");
     }
@@ -1554,10 +1597,28 @@ fn say(level: &str, what: &str, detail: &str) {
         return;
     }
     if detail.is_empty() {
-        println!("{tag} {what}");
+        println!("{level:<4} {what}");
     } else {
-        println!("{tag} {what}: {detail}");
+        println!("{level:<4} {what}: {detail}");
     }
+}
+
+fn report(ok: Option<bool>, what: &str, detail: &str) {
+    say(
+        match ok {
+            Some(true) => "ok",
+            Some(false) => "fail",
+            None => "info",
+        },
+        what,
+        detail,
+    );
+}
+
+/// Something to look at that does not stop Tablet from working.
+#[cfg(target_os = "linux")]
+fn warn(what: &str, detail: &str) {
+    say("warn", what, detail);
 }
 
 #[cfg(target_os = "linux")]
@@ -1603,24 +1664,6 @@ fn doctor_client(cfg: &Config) -> bool {
         report(Some(false), "libraries", &found.summary());
         if cfg.doctor.repair.trim().is_empty() {
             report(
-fn report(ok: Option<bool>, what: &str, detail: &str) {
-    say(
-        match ok {
-            Some(true) => "ok",
-            Some(false) => "fail",
-            None => "info",
-        },
-        what,
-        detail,
-    );
-}
-
-/// Something to look at that does not stop Tablet from working.
-#[cfg(target_os = "linux")]
-fn warn(what: &str, detail: &str) {
-    say("warn", what, detail);
-}
-
                 None,
                 "repair",
                 "rebuild or reinstall openvpn3 (an AUR build: `paru -S --rebuild openvpn3`), or set doctor.repair",
@@ -1648,8 +1691,7 @@ fn warn(what: &str, detail: &str) {
         );
     }
     if !found.outdated.is_empty() {
-        report(
-            None,
+        warn(
             "services",
             &format!(
                 "{} run a replaced binary; they restart when idle, or with `sudo pkill -f openvpn3-service-`",
@@ -1776,39 +1818,52 @@ fn doctor_desktop() -> bool {
             "not Hyprland, sway or niri; the drawer opens centered",
         ),
     }
+    let gantry = bar_anchor::gantry::running();
+    if gantry {
+        report(Some(true), "bar", "Gantry is running and hosts the lamp");
+    }
     match tablet_core::waybar::config_path() {
         Some(p) => {
             let text = tablet_core::waybar::config_text(&p);
             let runs = text.contains("tablet bar");
-            failed |= !runs;
             // Defining the module is not showing it.
             let listed = text.matches("\"custom/tablet\"").count() > 1;
-            report(
-                match (runs, listed) {
-                    (true, true) => Some(true),
-                    (true, false) => None,
-                    (false, _) => Some(false),
-                },
-                "waybar config",
-                &format!(
-                    "{}: {}",
-                    paths::tilde(&p),
-                    match (runs, listed) {
-                        (true, true) => "runs `tablet bar` and lists \"custom/tablet\"",
-                        (true, false) =>
-                            "runs `tablet bar`, but \"custom/tablet\" is in no modules list",
-                        (false, _) => "no module runs `tablet bar`",
-                    }
+            let path = paths::tilde(&p);
+            match (runs, listed) {
+                (true, true) => report(
+                    Some(true),
+                    "waybar config",
+                    &format!("{path}: runs `tablet bar` and lists \"custom/tablet\""),
                 ),
-            );
-            if text.contains("tablet flip") {
-                report(
+                (true, false) => warn(
+                    "waybar config",
+                    &format!(
+                        "{path}: runs `tablet bar`, but \"custom/tablet\" is in no modules list"
+                    ),
+                ),
+                // A config left over from before Gantry is nobody's bar.
+                (false, _) if gantry => report(
                     None,
+                    "waybar config",
+                    &format!("{path}: no module runs `tablet bar`; Gantry shows the lamp"),
+                ),
+                (false, _) => {
+                    failed = true;
+                    report(
+                        Some(false),
+                        "waybar config",
+                        &format!("{path}: no module runs `tablet bar`"),
+                    );
+                }
+            }
+            if text.contains("tablet flip") {
+                warn(
                     "waybar config",
                     "`tablet flip` is gone; a click runs `tablet toggle` (README, Waybar)",
                 );
             }
         }
+        None if gantry => {}
         None => report(None, "waybar config", "not found"),
     }
     let board = paths::exe()
@@ -1816,8 +1871,7 @@ fn doctor_desktop() -> bool {
         .filter(|p| p.exists());
     match board {
         Some(p) => report(Some(true), "drawer", &p.display().to_string()),
-        None => report(
-            None,
+        None => warn(
             "drawer",
             "tablet-board not next to tablet; it must be on PATH",
         ),
@@ -1835,10 +1889,25 @@ fn doctor_desktop() -> bool {
     false
 }
 
-fn doctor(repair: bool) -> Result<i32> {
+fn doctor(repair: bool, json: bool) -> Result<i32> {
     if repair {
         return command(Request::Repair);
     }
+    if !json {
+        return examine();
+    }
+    COLLECTED.set(Some(vec![]));
+    let code = examine();
+    let checks = COLLECTED.take().unwrap_or_default();
+    let code = code?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({ "ok": code == 0, "checks": checks }))?
+    );
+    Ok(code)
+}
+
+fn examine() -> Result<i32> {
     let mut failed = false;
     let (cfg, err) = Config::load();
     match err {
@@ -1991,6 +2060,38 @@ mod tests {
             for w in &words {
                 assert!(has(w), "{file} does not mention `{w}`");
             }
+        }
+    }
+
+    #[test]
+    fn the_style_and_the_man_page_know_every_lamp() {
+        let man = include_str!("../../../packaging/man/tablet.1").replace("\\-", "-");
+        let css = include_str!("../../../packaging/examples/waybar-style.css");
+        for lamp in [
+            "off",
+            "lan-ok",
+            "wifi-ok",
+            "held",
+            "unchecked",
+            "degraded",
+            "portal",
+            "down",
+            "connecting",
+            "signin",
+            "asking",
+            "stale",
+            "failed",
+            "dropped",
+            "broken",
+            "offline",
+            "pulse",
+        ] {
+            let word = |text: &str| {
+                text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .any(|w| w == lamp)
+            };
+            assert!(word(css), "waybar-style.css does not style `{lamp}`");
+            assert!(word(&man), "tablet.1 does not mention `{lamp}`");
         }
     }
 

@@ -51,9 +51,9 @@ _tablet() {
         need) _arguments '--reason[why the agent needs it]:text' '--timeout[seconds to wait for you]:seconds' '1:profile:_tablet_profiles' ;;
         toggle|show) _arguments '--tab[the tab to open on]:tab:(now wifi map checks doctor history)' '--center[open centered]' ;;
         status) _arguments '--json[print the snapshot as JSON]' ;;
-        history) _arguments '--count[how many entries]:count' ;;
+        history) _arguments '--count[how many entries]:count' '--json[as JSON]' ;;
         restart) _arguments '--force[end a daemon that does not answer]' ;;
-        doctor) _arguments '--repair[run doctor.repair]' ;;
+        doctor) _arguments '--repair[run doctor.repair]' '--json[as JSON]' ;;
     esac
 }
 

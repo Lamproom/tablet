@@ -91,6 +91,13 @@ with status 75, which `packaging/systemd/tablet.service` treats as success
 and does not restart.
 
 ## Drivers
+A command that finds no daemon (`tablet bar` after an upgrade retired it, or
+`tablet restart`) asks systemd for it when `tablet.service` is enabled or
+running, and starts one itself only when it is not, or when systemd's does not
+answer within 6 seconds. A daemon started by the bar is in the bar's control
+group and ends with it. `TABLET_RUNTIME_DIR` turns this off: a second copy is
+never the installed unit's.
+
 
 The daemon talks to the VPN client through a driver: it lists and reads
 sessions, signals when they change (sessions came or went, one changed, a
@@ -411,6 +418,11 @@ They do not break anything new, so they only show in the drawer and
 `tablet doctor`.
 
 The daemon runs the doctor at start, whenever `/etc/ld.so.cache` changes
+`tablet doctor` prints a line per check, with `ok`, `info`, `warn` (worth a
+look, and Tablet works) or `fail`, and exits 1 when one failed; `--json` gives
+the same as `{"ok", "checks": [{"name", "level", "detail"}]}`. With Gantry
+running, a Waybar config that does not mention Tablet is not a failure.
+
 (checked once a minute; package managers run `ldconfig` after installing
 libraries), before a connect while openvpn3 is broken, after a repair and
 on `doctor`. A connect while it is still broken fails at once with the

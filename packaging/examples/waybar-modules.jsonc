@@ -1,10 +1,12 @@
 // Waybar module for Tablet, from the README. Merge it into your
 // ~/.config/waybar/config.jsonc and add "custom/tablet" to a modules list.
+// For a copy in ~/.local/bin that waybar does not have on its PATH, write
+// ~/.local/bin/tablet instead.
 "custom/tablet": {
-  "exec": "~/.local/bin/tablet bar",
+  "exec": "tablet bar",
   "return-type": "json",
-  "on-click": "~/.local/bin/tablet toggle",
-  "on-click-right": "~/.local/bin/tablet toggle --tab checks",
-  "on-click-middle": "~/.local/bin/tablet check",
+  "on-click": "tablet toggle",
+  "on-click-right": "tablet toggle --tab checks",
+  "on-click-middle": "tablet check",
   "tooltip": true
 }

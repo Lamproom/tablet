@@ -192,8 +192,11 @@ calls without a password:
 sudo install -Dm644 packaging/polkit/50-tablet.rules /etc/polkit-1/rules.d/50-tablet.rules
 ```
 
-The daemon starts the first time waybar runs `tablet bar`. To start it with
-your session instead, copy
+The daemon starts the first time the bar runs `tablet bar`. To start it with
+your session instead (recommended: it then outlives the bar, and every
+command that finds it gone starts it through systemd again),
+`systemctl --user enable --now tablet.service`. The package installs the
+unit; for a build in `~/.local/bin`, copy
 [`packaging/systemd/tablet.service`](packaging/systemd/tablet.service) to
 `~/.config/systemd/user/`, point `ExecStart` at `%h/.local/bin/tablet`, and
 `systemctl --user enable --now tablet.service`.
@@ -323,6 +326,7 @@ tablet need work --reason "Nexus only answers on the VPN" -- ./mvnw verify
 tablet check   # every probe, the DNS and the counters, right now
 tablet status --json
 ```
+tablet doctor --json   # {"ok": ..., "checks": [{"name", "level", "detail"}]}
 
 `tablet need` never connects on its own: the request waits for you to press
 Connect in the drawer, which shows which program asked, the command, its
@@ -352,8 +356,9 @@ tablet wifi [scan|connect <ssid>|disconnect|forget <ssid>|on|off]
 tablet portal                     open the waiting captive portal sign-in page
 tablet need [profile] [--reason <text>] [--timeout <secs>] -- <command>...
 tablet status [--json]            every profile, link, Wi-Fi and session
-tablet history [--count <n>]      what happened, newest first
-tablet doctor [--repair]          check openvpn3, backends, DNS, polkit and bar
+tablet history [--count <n>] [--json]
+                                  what happened, newest first
+tablet doctor [--repair] [--json] check openvpn3, backends, DNS, polkit and bar
 tablet toggle | show | hide       the drawer (--tab now|wifi|map|checks|doctor|history)
 tablet bar                        the waybar module
 tablet daemon | restart [--force]

@@ -1,18 +1,21 @@
-.TH TABLET 1 "2026-11-13" "tablet" "User Commands"
+.TH TABLET 1 "2026-12-30" "tablet" "User Commands"
 .SH NAME
-tablet \- the VPN lamp for waybar, around openvpn3
+tablet \- the network and VPN lamp for your bar
 .SH SYNOPSIS
 .B tablet
 .I command
 .RI [ arguments ]
 .SH DESCRIPTION
 .B tablet
-follows every openvpn3 session on the system bus and shows one lamp in a
-waybar module: dim while nothing is connected, frost while a tunnel is held
+follows the machine's links, Wi\-Fi, routes and DNS and every openvpn3 or
+WireGuard tunnel, and shows one lamp in a waybar or Gantry module: green
+while the network is up and no tunnel is held, dim while nothing is
+connected, frost while a tunnel is held
 and a probe answered through it, plain while one is held with nothing to
 prove it works, amber while it connects, waits on a sign\-in or an agent's
-request, or a check finds fault with it, orange when it is stale, and red
-when it failed or dropped.
+request, or a check finds fault with it, orange when it is stale or a
+captive portal wants a sign\-in, and red when it failed or dropped or the
+machine has no network.
 A held tunnel is checked: the hosts a profile names must answer, the
 tunnel's DNS must have the profile's resolvers and zones, and the server
 must keep sending.
@@ -39,7 +42,8 @@ Start a session for the profile, or the default profile.
 A stale, failed or dropped profile is reconnected.
 With
 .B \-\-wait
-return once it works (0) or does not (75).
+return once it works (0) or does not (75), which includes a tunnel that is
+connected and that its checks say cannot be used.
 Also
 .BR up .
 .TP
@@ -106,11 +110,13 @@ openvpn3's health.
 What happened, newest first
 .RB ( \-n
 is short for
-.BR \-\-count ):
+.BR \-\-count ;
+.B \-\-json
+prints the entries as one JSON array):
 connected, reconnected, stale, recovered,
 failed, dropped, disconnected, broken, repaired.
 .TP
-.BR doctor " [" \-\-repair ]
+.BR doctor " [" \-\-repair "] [" \-\-json ]
 Check the config, the profiles' files, openvpn3 and its libraries,
 systemd\-resolved, the polkit rule, the daemon, the compositor and the
 waybar config with the files it includes.
@@ -119,6 +125,13 @@ With
 .B \-\-repair
 run
 .BR doctor.repair .
+With
+.B \-\-json
+print one object with
+.B ok
+and
+.BR checks ,
+each with a name, a level (ok, info, warn or fail) and what was found.
 .TP
 .BI toggle " \fR[\fP\-\-tab name\fR] [\fP\-\-center\fR]\fP"
 Open or close the drawer from the clicked icon (for
@@ -170,9 +183,13 @@ Print the version.
 Classes:
 .BR off ", " held ", " unchecked ", " degraded ", " connecting ", " signin ", " asking ,
 .BR stale ", " failed ", " dropped ", " broken ", " offline ,
+.BR lan\-ok ", " wifi\-ok ", " portal ", " down ,
 and
 .B pulse
 while it waits on something.
+.B degraded
+comes with a second class that says what is at fault:
+.BR lan ", " link ", " config " or " tunnel .
 .SH FILES
 .TP
 .I ~/.config/tablet/config.toml

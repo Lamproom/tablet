@@ -31,6 +31,8 @@ export DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
 # Socket paths must stay short (sun_path), so not a deep workspace path.
 root=$(mktemp -d /tmp/tb-e2e.XXXXXX)
 export TABLET_RUNTIME_DIR=$root/run TABLET_STATE_DIR=$root/state TABLET_CONFIG_DIR=$root/config
+# No Gantry but this one, which is not running: the doctor asks for it.
+export GANTRY_RUNTIME_DIR=$root/gantry
 mkdir -p "$TABLET_CONFIG_DIR" "$root/bin" "$root/xdg/waybar"
 # No waybar config but the one a check writes here.
 export XDG_CONFIG_HOME=$root/xdg
