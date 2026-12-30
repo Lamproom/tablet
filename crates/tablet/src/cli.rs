@@ -1193,7 +1193,10 @@ fn wifi_cmd(action: Option<&str>, arg: Option<&str>) -> Result<i32> {
             if let Some(e) = r.error {
                 return Err(anyhow!(e));
             }
-            wifi_cmd(None, None)
+            let code = wifi_cmd(None, None)?;
+            // The scan has only begun: this is the list from before it.
+            eprintln!("tablet: scanning. `tablet wifi` lists what it finds in a few seconds");
+            Ok(code)
         }
         Some("disconnect") => command(Request::WifiDisconnect),
         Some("forget") => {
