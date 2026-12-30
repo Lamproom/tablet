@@ -68,8 +68,13 @@ pub fn watch_file(file: &Path, changed: impl Fn()) {
                         break;
                     }
                 }
-                // The watched directory itself went away.
-                if !dir.is_dir() {
+                // The watched directory itself went away. There may be another
+                // in its place by now, which this watch is not on.
+                let moved = matches!(
+                    ev.kind,
+                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+                );
+                if !dir.is_dir() || moved && ev.paths.iter().any(|p| p == dir) {
                     break;
                 }
             }
@@ -123,6 +128,36 @@ mod tests {
         std::fs::write(&tmp, "x = 1\n").unwrap();
         std::fs::rename(&tmp, &file).unwrap();
         assert!(next(&rx));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_directory_made_again_at_once_is_watched() {
+        let root = std::env::temp_dir().join(format!("tablet-watch-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("tablet");
+        let file = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "x = 1\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        {
+            let file = file.clone();
+            std::thread::spawn(move || {
+                watch_file(&file, || {
+                    let _ = tx.send(());
+                    // Reading the config takes the daemon a moment.
+                    std::thread::sleep(Duration::from_millis(400));
+                })
+            });
+        }
+        assert!(next(&rx));
+        // Gone and back before the watch looks again.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "x = 2\n").unwrap();
+        while rx.recv_timeout(Duration::from_secs(1)).is_ok() {}
+        std::fs::write(&file, "x = 3\n").unwrap();
+        assert!(next(&rx), "an edit in the new directory");
         let _ = std::fs::remove_dir_all(&root);
     }
 
