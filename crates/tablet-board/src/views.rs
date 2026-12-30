@@ -625,6 +625,7 @@ pub fn render_wifi(d: &Rc<Board>, content: &gtk::Box, s: &Snapshot) {
                 bd.before_rebuild();
                 bar_anchor::widgets::clear(&lb);
                 populate_wifi_list(&bd, &lb, &cb, &snap);
+                bd.sync_footer();
             }
         });
     }

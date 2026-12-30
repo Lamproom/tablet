@@ -429,10 +429,13 @@ pub struct Board {
     /// A rebuild took the focused button away: Enter is nobody's until you
     /// move again, with an arrow or to a tab.
     unfocused: Cell<bool>,
-    /// Tab led out of a field or a form, or it went under the typing. A digit
-    /// typed next may still be meant for it, so only an arrow or a click on a
-    /// tab gives Enter back.
+    /// Tab led out of a field or a form, or it went under the typing. What is
+    /// typed next may still be meant for it, so Enter and the single-letter
+    /// shortcuts wait until an arrow, Esc, or a click on a tab.
     left_field: Cell<bool>,
+    /// True while `render_body` is tearing down and rebuilding widgets, so
+    /// focus churn inside it does not refresh the footer until it finishes.
+    rebuilding: Cell<bool>,
     /// The profile whose reconnect was pressed once and takes a second press.
     again: RefCell<Again>,
     /// When that first press was.
@@ -556,6 +559,7 @@ impl Board {
             relinked: Cell::new(false),
             unfocused: Cell::new(false),
             left_field: Cell::new(false),
+            rebuilding: Cell::new(false),
             again: RefCell::new(Again::default()),
             first_press: Cell::new(None),
             since: RefCell::new(HashMap::new()),
@@ -605,9 +609,16 @@ impl Board {
         let w = Rc::downgrade(self);
         self.tabs.connect_selected(move |tab| {
             if let Some(d) = w.upgrade() {
-                d.set_tab(tab);
                 d.left_field.set(false);
                 d.unfocused.set(false);
+                d.set_tab(tab);
+                d.sync_footer();
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.drawer.window().connect_focus_widget_notify(move |_| {
+            if let Some(d) = w.upgrade().filter(|d| !d.rebuilding.get()) {
+                d.sync_footer();
             }
         });
         // The shared keyboard: chords and a held letter's repeats never
@@ -1235,6 +1246,7 @@ impl Board {
         }
         gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
         self.unfocused.set(true);
+        self.sync_footer();
     }
 
     fn focus_in_filter(&self) -> bool {
@@ -1483,6 +1495,7 @@ impl Board {
                     if let Some(f) = self.wifi_filter_entry.borrow().as_ref() {
                         f.grab_focus();
                     }
+                    self.sync_footer();
                     None
                 }
             };
@@ -1496,12 +1509,15 @@ impl Board {
                 }
                 self.set_tab(t);
                 self.moved_by_key();
+                self.sync_footer();
             }
             return glib::Propagation::Stop;
         }
         // While typing in any entry, let GTK keep Return, BackSpace/Delete repeats, and arrows.
         if p.in_entry {
-            self.left_field.set(false);
+            if self.left_field.replace(false) {
+                self.sync_footer();
+            }
             // Held, it would go on into the next field, or submit again.
             if !p.fresh && matches!(p.key, gdk::Key::Return | gdk::Key::KP_Enter) {
                 return glib::Propagation::Stop;
@@ -1514,6 +1530,7 @@ impl Board {
         ) {
             self.left_field.set(false);
             self.unfocused.set(false);
+            self.sync_footer();
             return glib::Propagation::Proceed;
         }
         // Held down it repeats, and acts once.
@@ -1539,7 +1556,7 @@ impl Board {
                     self.send(a.request);
                 }
             }
-            gdk::Key::n if live => {
+            gdk::Key::n if live && !self.left_field.get() => {
                 if let Some(a) = s.asks.iter().find(|a| !a.accepted)
                     && self.settled(&format!("ask:{}:no", a.id))
                 {
@@ -1549,11 +1566,12 @@ impl Board {
                     });
                 }
             }
-            gdk::Key::r if live => self.reconnect_key(&s),
-            gdk::Key::k if live => self.check(None),
+            gdk::Key::r if live && !self.left_field.get() => self.reconnect_key(&s),
+            gdk::Key::k if live && !self.left_field.get() => self.check(None),
             gdk::Key::w => {
                 self.set_tab(Tab::Wifi);
                 self.moved_by_key();
+                self.sync_footer();
             }
             _ => return glib::Propagation::Proceed,
         }
@@ -1574,7 +1592,7 @@ impl Board {
         let Some((name, ask_first)) = view::reconnect_key(s) else {
             return;
         };
-        if ask_first && !self.pressed_again(&name, "Press r again") {
+        if ask_first && (self.just_pressed(&name) || !self.pressed_again(&name, "Press r again")) {
             return;
         }
         self.send(Request::Reconnect {
@@ -1874,9 +1892,16 @@ impl Board {
         let Some(s) = self.snap.borrow().clone() else {
             return;
         };
-        self.render_header(&s);
+        self.rebuilding.set(true);
+        self.render_body(&s);
+        self.rebuilding.set(false);
+        self.render_footer(&s);
+    }
+
+    fn render_body(self: &Rc<Self>, s: &Snapshot) {
+        self.render_header(s);
         self.render_notice();
-        let primary = view::primary(&s).map(|a| primary_name(&a));
+        let primary = view::primary(s).map(|a| primary_name(&a));
         self.since
             .borrow_mut()
             .retain(|n, _| !n.starts_with(PRIMARY) || Some(n) == primary.as_ref());
@@ -1885,7 +1910,7 @@ impl Board {
         }
         self.tabs.select(self.tab.get());
         self.tabs.set_badge(Tab::Doctor, None, s.doctor.broken());
-        let checks_failed = view::checks_failed_count(&s);
+        let checks_failed = view::checks_failed_count(s);
         self.tabs.set_badge(
             Tab::Checks,
             (checks_failed > 0).then_some(checks_failed),
@@ -1893,7 +1918,7 @@ impl Board {
         );
         // Always keep agent requests up to date even while a Wi-Fi form or
         // filter entry is active so requests are never hidden behind a form.
-        let ask_sig = ask_signature(&s);
+        let ask_sig = ask_signature(s);
         let mut ask_changed = false;
         if *self.built_ask.borrow() != ask_sig {
             ask_changed = true;
@@ -1904,7 +1929,7 @@ impl Board {
                 .filter(|n| n.starts_with("ask:"));
             self.ask_tickers.borrow_mut().clear();
             self.drawn.borrow_mut().retain(|n| !n.starts_with("ask:"));
-            self.render_ask(&s);
+            self.render_ask(s);
             if let Some(name) = focused_ask {
                 let same = named(&self.ask, &name);
                 if same.is_none_or(|w| !w.grab_focus()) {
@@ -1924,7 +1949,7 @@ impl Board {
         // Rebuild only when something shown changed: rebuilding resets
         // hover and focus. On Wi-Fi, keep active form inputs intact and
         // refresh the scan list in place when only the filter has focus.
-        let sig = signature(&s, self.tab.get());
+        let sig = signature(s, self.tab.get());
         let mut dropped_focused_form = false;
         if self.tab.get() == Tab::Wifi && !self.built.borrow().is_empty() {
             if self.wifi_selected.borrow().is_some() {
@@ -1954,7 +1979,7 @@ impl Board {
                     && self.wifi_list.borrow().is_some()
                 {
                     *self.built.borrow_mut() = sig;
-                    crate::views::refresh_wifi_in_place(self, &s);
+                    crate::views::refresh_wifi_in_place(self, s);
                     self.tick();
                     return;
                 }
@@ -1977,7 +2002,7 @@ impl Board {
                     && self.wifi_list.borrow().is_some()
                 {
                     *self.built.borrow_mut() = sig;
-                    crate::views::refresh_wifi_in_place(self, &s);
+                    crate::views::refresh_wifi_in_place(self, s);
                     self.tick();
                     return;
                 } else if *self.built.borrow() == sig {
@@ -2000,7 +2025,7 @@ impl Board {
                     .borrow_mut()
                     .retain(|n| n.starts_with("ask:") || n.starts_with("checks:why:"));
                 clear(&cards_box);
-                self.populate_checks_cards(&cards_box, &s);
+                self.populate_checks_cards(&cards_box, s);
                 let drawn = self.drawn.borrow();
                 self.since
                     .borrow_mut()
@@ -2086,12 +2111,12 @@ impl Board {
         }
         clear(&self.content);
         match self.tab.get() {
-            Tab::Now => self.render_now(&s),
-            Tab::Wifi => crate::views::render_wifi(self, &self.content, &s),
-            Tab::Map => crate::views::render_map(self, &self.content, &s, &self.cfg.borrow()),
-            Tab::Checks => self.render_checks(&s),
-            Tab::Doctor => self.render_doctor(&s),
-            Tab::History => self.render_history(&s),
+            Tab::Now => self.render_now(s),
+            Tab::Wifi => crate::views::render_wifi(self, &self.content, s),
+            Tab::Map => crate::views::render_map(self, &self.content, s, &self.cfg.borrow()),
+            Tab::Checks => self.render_checks(s),
+            Tab::Doctor => self.render_doctor(s),
+            Tab::History => self.render_history(s),
         }
         // The focus goes back without taking the list back to it: the wheel
         // may have gone elsewhere since.
@@ -2172,7 +2197,12 @@ impl Board {
             sub.push_str(&format!(" \u{b7} {server}"));
         }
         self.header.set_sub(&sub);
-        self.render_footer(s);
+    }
+
+    pub(crate) fn sync_footer(&self) {
+        if let Some(s) = self.snap.borrow().as_ref() {
+            self.render_footer(s);
+        }
     }
 
     fn render_footer(&self, s: &Snapshot) {
@@ -2184,8 +2214,11 @@ impl Board {
             Some(_) => vec![("1-6", "tabs"), ("Esc", "close")],
             None => view::hints_for_tab(s, self.tab.get().slug()),
         };
-        if self.wifi_form() {
+        if self.wifi_form() || self.unfocused.get() {
             hints.retain(|(k, _)| *k != "Enter");
+        }
+        if self.left_field.get() {
+            hints.retain(|(k, _)| !matches!(*k, "n" | "r" | "k"));
         }
         if self.nested()
             && let Some(esc) = hints.iter_mut().find(|(k, _)| *k == "Esc")
@@ -3911,9 +3944,41 @@ mod tests {
             };
             press(gdk::Key::Tab, true);
             press(gdk::Key::_1, false);
-            assert!(board.tab.get() == Tab::Now && board.unfocused.get());
+            assert!(board.tab.get() == Tab::Now && board.unfocused.get() && board.left_field.get());
+            {
+                let hints = board.last_hints.borrow();
+                assert!(
+                    hints
+                        .iter()
+                        .all(|(k, _)| !matches!(*k, "Enter" | "n" | "r" | "k")),
+                    "hints should omit disarmed keys: {hints:?}"
+                );
+            }
             press(gdk::Key::Down, false);
-            assert!(!board.unfocused.get());
+            assert!(!board.unfocused.get() && !board.left_field.get());
+            assert!(
+                board.last_hints.borrow().iter().any(|(k, _)| *k == "Enter"),
+                "hints should restore Enter after arrow: {:?}",
+                board.last_hints.borrow()
+            );
+            // Esc out of `why` input updates footer from Esc back to Esc close and hides Enter.
+            board.set_tab(Tab::Checks);
+            pump(30);
+            let why_in = named(&board.content, "checks:why:input").expect("why entry");
+            assert!(why_in.grab_focus());
+            pump(20);
+            assert!(
+                board.last_hints.borrow().contains(&("Esc", "back")),
+                "why focus should show Esc back: {:?}",
+                board.last_hints.borrow()
+            );
+            press(gdk::Key::Escape, true);
+            assert!(
+                board.last_hints.borrow().contains(&("Esc", "close"))
+                    && board.last_hints.borrow().iter().all(|(k, _)| *k != "Enter"),
+                "Esc out of why should show Esc close without Enter: {:?}",
+                board.last_hints.borrow()
+            );
             // Out of a form's menu too, but not off a button in the list.
             board.set_tab(Tab::Wifi);
             board.toggle_hidden_wifi();
