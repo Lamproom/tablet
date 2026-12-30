@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tablet_core::config::Config;
 use tablet_core::model::{Phase, ProfileView, Snapshot};
+use tablet_core::network::{WifiNetwork, WifiSecurity};
 use tablet_core::protocol::{Event, Request};
 use tablet_core::route::{TraceReport, TraceStage};
 use tablet_core::text::{ago, bytes, day_heading, hhmm, rate, span, when};
@@ -451,6 +452,8 @@ pub struct Board {
     areas: RefCell<Vec<gtk::DrawingArea>>,
     wifi_filter: RefCell<String>,
     wifi_selected: RefCell<Option<String>>,
+    /// Two networks may share the name: which of them is selected.
+    wifi_selected_sec: Cell<Option<WifiSecurity>>,
     wifi_hidden_open: Cell<bool>,
     /// The hidden network's form while it is open, and its Join button: a
     /// rebuild puts the same one back, with what was typed in it.
@@ -565,6 +568,7 @@ impl Board {
             areas: RefCell::new(vec![]),
             wifi_filter: RefCell::new(String::new()),
             wifi_selected: RefCell::new(None),
+            wifi_selected_sec: Cell::new(None),
             wifi_hidden_open: Cell::new(false),
             wifi_hidden_form: RefCell::new(None),
             wifi_list: RefCell::new(None),
@@ -958,7 +962,24 @@ impl Board {
         self.wifi_auto_draft.set(None);
     }
 
+    pub(crate) fn is_wifi_selected(&self, n: &WifiNetwork) -> bool {
+        self.wifi_selected.borrow().as_deref() == Some(n.ssid.as_str())
+            && self
+                .wifi_selected_sec
+                .get()
+                .is_none_or(|sec| sec == n.security)
+    }
+
+    pub(crate) fn select_wifi(self: &Rc<Self>, n: &WifiNetwork) {
+        self.pick_wifi(Some(n.ssid.clone()), Some(n.security));
+    }
+
     pub(crate) fn set_wifi_selected(self: &Rc<Self>, ssid: Option<String>) {
+        self.pick_wifi(ssid, None);
+    }
+
+    fn pick_wifi(self: &Rc<Self>, ssid: Option<String>, sec: Option<WifiSecurity>) {
+        self.wifi_selected_sec.set(sec);
         if ssid.is_some() {
             self.wifi_hidden_open.set(false);
             self.wifi_hidden_form.borrow_mut().take();
@@ -1832,15 +1853,10 @@ impl Board {
         let sig = signature(&s, self.tab.get());
         let mut dropped_focused_form = false;
         if self.tab.get() == Tab::Wifi && !self.built.borrow().is_empty() {
-            let sel = self.wifi_selected();
-            if let Some(sel) = sel {
-                let now_connected = s
-                    .network
-                    .wifi
-                    .networks
-                    .iter()
-                    .any(|n| n.ssid == sel && n.connected);
-                let in_scan = s.network.wifi.networks.iter().any(|n| n.ssid == sel);
+            if self.wifi_selected.borrow().is_some() {
+                let nets = &s.network.wifi.networks;
+                let now_connected = nets.iter().any(|n| self.is_wifi_selected(n) && n.connected);
+                let in_scan = nets.iter().any(|n| self.is_wifi_selected(n));
                 let active = self.wifi_form_active_in_ui();
                 if now_connected || (!in_scan && !active) {
                     self.wifi_selected.borrow_mut().take();
@@ -3588,6 +3604,31 @@ mod tests {
             }));
             pump(30);
             assert!(sw.state() && sw.is_active());
+
+            // 3c-twin. Connected to one network, typing the passphrase of another with its
+            // name: a scan does not take the form away, or the letters typed next are keys.
+            let twins = vec![
+                net("Lab-WPA3", WifiSecurity::Open, true),
+                net("Lab-WPA3", WifiSecurity::Wpa3, false),
+            ];
+            board.set_wifi_selected(None);
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(twins.clone(), true)),
+            }));
+            board.select_wifi(&twins[1]);
+            pump(30);
+            let pw = board.wifi_pw.borrow().clone().unwrap();
+            pw.set_text("halfpass");
+            let mut moved = twins.clone();
+            moved[1].rssi_dbm -= 9;
+            board.handle(Msg::Event(Event::Snapshot {
+                snapshot: Box::new(make_snap(moved, true)),
+            }));
+            pump(30);
+            assert_eq!(board.wifi_selected().as_deref(), Some("Lab-WPA3"));
+            assert_eq!(board.wifi_pw.borrow().as_ref().unwrap().text(), "halfpass");
+            let focus = gtk::prelude::GtkWindowExt::focus(board.drawer().window());
+            assert!(focus.is_some_and(|w| w.is_ancestor(&pw)));
 
             // 3d. Hidden form stays open while scan list updates in place.
             board.set_wifi_filter_raw(String::new());

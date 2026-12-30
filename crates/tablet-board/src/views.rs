@@ -688,7 +688,14 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
         .is_some_and(|dev| s.network.default_device.as_deref() == Some(dev));
 
     for net in visible {
-        let is_sel = selected.as_deref() == Some(net.ssid.as_str());
+        let is_sel = d.is_wifi_selected(net);
+        // Two networks may share a name, and then their buttons must not.
+        let twin = w.networks.iter().filter(|o| o.ssid == net.ssid).count() > 1;
+        let id = if twin {
+            format!("{}:{}", net.ssid, net.security.slug())
+        } else {
+            net.ssid.clone()
+        };
         if net.connected {
             let ctone = view::wifi_tone(w, s.network.lan.as_ref(), on_default);
             let tone = map_tone(ctone);
@@ -743,7 +750,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                 None,
             ));
             if net.saved {
-                let key = format!("wifi:forget:{}", net.ssid);
+                let key = format!("wifi:forget:{id}");
                 let prompt = format!("Press again to forget {}", net.ssid);
                 btns.append(&d.net_button(
                     &key,
@@ -850,12 +857,12 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                     pw_in.connect_activate(move |_| ss());
                 }
                 let go = gtk::Button::with_label("Connect");
-                go.set_widget_name(&format!("wifi:connect:{}", net.ssid));
+                go.set_widget_name(&format!("wifi:connect:{id}"));
                 go.set_focus_on_click(false);
                 go.set_sensitive(online);
                 go.add_css_class("primary");
                 let bd = d.clone();
-                let key = format!("wifi:connect:{}", net.ssid);
+                let key = format!("wifi:connect:{id}");
                 d.register_drawn(&key);
                 go.connect_clicked(move |_| {
                     if bd.settled(&key) && !bd.cancels_first_press(None) {
@@ -865,7 +872,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                 btns.append(&go);
             }
             let cancel = gtk::Button::with_label("Cancel");
-            let key = format!("wifi:cancel:{}", net.ssid);
+            let key = format!("wifi:cancel:{id}");
             cancel.set_widget_name(&key);
             d.register_drawn(&key);
             cancel.set_focus_on_click(false);
@@ -885,7 +892,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
             btns.append(&cancel);
             if net.saved {
                 let forget = gtk::Button::with_label("Forget");
-                let key = format!("wifi:forget:{}", net.ssid);
+                let key = format!("wifi:forget:{id}");
                 let prompt = format!("Press again to forget {}", net.ssid);
                 forget.set_widget_name(&key);
                 forget.set_focus_on_click(false);
@@ -946,7 +953,7 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                 net.saved || matches!(net.security, WifiSecurity::Open | WifiSecurity::Owe);
             let action_top: gtk::Widget = if direct_join {
                 let b = d.net_button(
-                    &format!("wifi:join:{}", net.ssid),
+                    &format!("wifi:join:{id}"),
                     "Join",
                     Request::WifiConnect {
                         ssid: net.ssid.clone(),
@@ -962,24 +969,24 @@ fn populate_wifi_list(d: &Rc<Board>, content: &gtk::Box, count_badge: &gtk::Labe
                 b.upcast()
             } else {
                 let pick = gtk::Button::with_label("Select");
-                pick.set_widget_name(&format!("wifi:join:{}", net.ssid));
+                pick.set_widget_name(&format!("wifi:join:{id}"));
                 pick.set_focus_on_click(false);
                 pick.set_sensitive(online);
                 pick.add_css_class("flat-chip");
                 let bd = d.clone();
-                let ssid = net.ssid.clone();
-                let key = format!("wifi:join:{}", net.ssid);
+                let net = net.clone();
+                let key = format!("wifi:join:{id}");
                 d.register_drawn(&key);
                 pick.connect_clicked(move |_| {
                     if bd.settled(&key) && !bd.cancels_first_press(None) {
-                        bd.set_wifi_selected(Some(ssid.clone()));
+                        bd.select_wifi(&net);
                     }
                 });
                 pick.upcast()
             };
 
             let forget_bot: Option<gtk::Widget> = if net.saved {
-                let key = format!("wifi:forget:{}", net.ssid);
+                let key = format!("wifi:forget:{id}");
                 let prompt = format!("Press again to forget {}", net.ssid);
                 let fb = d.net_button(
                     &key,
