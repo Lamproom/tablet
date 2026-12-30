@@ -415,8 +415,9 @@ A captive portal is over once a check gets the answer that says so. A check
 that fails, or gets something else, clears nothing.
 
 **Notifications** (`network.notify`): no network and a slow link once they
-have lasted, a portal, stale, dropped, failed and an agent's request. The
-portal and the request have an Open button (and a click on the notification
+have lasted, a portal, stale, dropped, failed and an agent's request. What
+comes and goes by itself (the first three and stale) is told once a minute at
+most; every drop, failure and request is told. The portal and the request have an Open button (and a click on the notification
 does the same), which opens the drawer on Now. Tablet is the one that speaks
 up about the network: Roundhouse holds its own alerts for link speed and a
 missing route back while Tablet runs and shows them, which it reads from the

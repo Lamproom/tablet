@@ -1257,7 +1257,9 @@ impl Model {
                 {
                     if self.cfg.network.notify && phase.trouble() {
                         let key = format!("{}:{}", phase.as_str(), p.name);
-                        if cooled(&self.last_notice, &key, wall) {
+                        // Only stale comes and goes by itself: the others stay
+                        // until someone connects again, so each is news.
+                        if phase != Phase::Stale || cooled(&self.last_notice, &key, wall) {
                             self.last_notice.insert(key, wall);
                             effects.push(Effect::Notify(NoticeEvent {
                                 summary: format!("{} {}", p.name, phase.label()),
@@ -3568,6 +3570,21 @@ ovpn = "/home/user/beta.ovpn"
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_second_drop_within_a_minute_is_told() {
+        let mut m = Model::new(cfg(), None, vec![], vec![]);
+        connected(&mut m, "/s/1");
+        sessions(&mut m, vec![], 10.0);
+        assert_eq!(notified(&m.refresh(10.0)), vec!["work dropped"]);
+        begin(&mut m, 20.0);
+        m.refresh(20.0);
+        let again = session("/s/2", minor::CONN_CONNECTED, 22.0);
+        sessions(&mut m, vec![again], 22.0);
+        m.refresh(22.0);
+        sessions(&mut m, vec![], 50.0);
+        assert_eq!(notified(&m.refresh(50.0)), vec!["work dropped"]);
     }
 
     #[test]
