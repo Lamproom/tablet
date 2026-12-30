@@ -84,10 +84,13 @@ pub fn read(
         },
     };
     state.rfkill_blocked = rfkill_blocked;
+    // By name where the signal is the same, or they change places each time.
     state.networks.sort_by(|a, b| {
         b.connected
             .cmp(&a.connected)
             .then(b.rssi_dbm.cmp(&a.rssi_dbm))
+            .then_with(|| a.ssid.cmp(&b.ssid))
+            .then(a.security.slug().cmp(b.security.slug()))
     });
     Some(state)
 }
