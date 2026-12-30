@@ -34,8 +34,9 @@ pub fn send_async(notice: NoticeEvent, desktop: BTreeMap<String, String>, open: 
 /// The connection that hears the buttons, once a notification had one: they
 /// are told to the one that sent it.
 static LISTENING: Mutex<Option<Connection>> = Mutex::new(None);
-/// The notifications with a button, newest last.
-static OURS: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::new());
+/// The notifications with a button, newest last, each with who showed it: a
+/// notification daemon that starts again counts from one again.
+static OURS: Mutex<VecDeque<(String, u32)>> = Mutex::new(VecDeque::new());
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -63,8 +64,9 @@ fn listen(conn: &Connection, open: Open) -> zbus::Result<()> {
                     std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await
                 {
                     let Ok(m) = m else { continue };
+                    let from = sender(&m);
                     if let Ok((id, _)) = m.body().deserialize::<(u32, String)>()
-                        && lock(&OURS).contains(&id)
+                        && lock(&OURS).contains(&(from, id))
                     {
                         open();
                     }
@@ -73,6 +75,13 @@ fn listen(conn: &Connection, open: Open) -> zbus::Result<()> {
             *lock(&LISTENING) = None;
         })?;
     Ok(())
+}
+
+fn sender(m: &zbus::Message) -> String {
+    m.header()
+        .sender()
+        .map(|s| s.to_string())
+        .unwrap_or_default()
 }
 
 fn send(notice: &NoticeEvent, desktop: &BTreeMap<String, String>, open: Open) -> zbus::Result<()> {
@@ -113,7 +122,8 @@ fn connect(desktop: &BTreeMap<String, String>) -> zbus::Result<Connection> {
     zbus::block_on(builder.method_timeout(Duration::from_secs(2)).build())
 }
 
-fn notify(conn: &Connection, notice: &NoticeEvent) -> zbus::Result<u32> {
+/// Who shows it, and the number it got.
+fn notify(conn: &Connection, notice: &NoticeEvent) -> zbus::Result<(String, u32)> {
     let urgency: u8 = match notice.urgency {
         "low" => 0,
         "critical" => 2,
@@ -144,5 +154,5 @@ fn notify(conn: &Connection, notice: &NoticeEvent) -> zbus::Result<u32> {
             -1i32,
         ),
     ))?;
-    reply.body().deserialize()
+    Ok((sender(&reply), reply.body().deserialize()?))
 }
