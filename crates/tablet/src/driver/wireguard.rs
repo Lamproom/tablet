@@ -99,6 +99,10 @@ fn run_ok(prog: &str, args: &[&str]) -> Result<()> {
         let off = len.saturating_sub(MAX_ERR);
         let mut out = vec![0; (len - off) as usize];
         f.read_exact_at(&mut out, off).ok()?;
+        if off > 0 {
+            let nl = out.iter().position(|&b| b == b'\n')?;
+            out.drain(..=nl);
+        }
         Some(out)
     });
     let why = reason(&String::from_utf8_lossy(&out.unwrap_or_default()));
@@ -179,5 +183,30 @@ mod tests {
         let e = run_ok("sh", &["-c", "sleep 5 & echo no >&2; exit 1"]).unwrap_err();
         assert_eq!(e.to_string(), "no");
         assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[test]
+    fn long_output_drops_partial_first_line() {
+        let e = run_ok(
+            "sh",
+            &[
+                "-c",
+                "awk 'BEGIN { for (i = 0; i < 1700; i++) print \"[#] ip -4 route add 10.0.0.1/32 dev wg0\"; print \"RTNETLINK answers: File exists\"; print \"[#] ip link delete dev wg0\" }' >&2; exit 1",
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(e.to_string(), "RTNETLINK answers: File exists");
+
+        let e = run_ok(
+            "sh",
+            &[
+                "-c",
+                "awk 'BEGIN { for (i = 0; i < 7000; i++) printf \"aaaaaaaaaa\"; printf \"SECRETVALUE\" }' >&2; exit 1",
+            ],
+        )
+        .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.starts_with("sh exited with "), "got: {msg}");
+        assert!(!msg.contains("SECRETVALUE"), "got: {msg}");
     }
 }
