@@ -32,10 +32,9 @@ for whatever you change.
 `cargo clippy --workspace --all-targets -- -D warnings`, `tools/e2e.sh`
 (the real daemon, bar and CLI against `tools/fake-openvpn3.py` on a private
 bus) and `tools/e2e-management.sh` (the same against the Windows and macOS
-driver, on Linux, with `tools/fake-openvpn2.py` in place of openvpn). CI also runs `cargo deny check`. The drawer needs
-gtk4-layer-shell; CI builds it with bar-anchor's `gtk4-layer-shell` action,
-and a `v*` tag is released by bar-anchor's shared release workflow after
-this repo's own checks (`.github/workflows/release.yml`). A release's notes
+driver, on Linux, with `tools/fake-openvpn2.py` in place of openvpn). Run `cargo deny check` too. The drawer needs
+gtk4-layer-shell; there is no GitHub Actions CI. `lamproom-release` (bar-anchor's
+`tools/release.sh`) tests, builds and publishes a release from this desk. A release's notes
 are `docs/releases/<version>.md`, in plain words for whoever installs it;
 the release fails without them.
 
@@ -156,11 +155,11 @@ what a port still owes; CI and the pre-push hook hold it to `platforms`.
 ## The installed copy
 
 This desk runs the released package, `lamproom-tablet-bin` from
-[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
-release is published:
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`.
+`lamproom-release` (`~/Sites/bar-anchor/tools/release.sh`) updates the package
+and installs it here. By hand:
 
 ```sh
-gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
 paru -Sy --pkgbuilds && paru -S lamproom-tablet-bin
 ```
 
