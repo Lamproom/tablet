@@ -572,9 +572,11 @@ you move again.
 When the daemon's stream ends, or no snapshot comes for 20 seconds, the chip
 says `offline`, a notice says when this is from, the clocks stop and the
 buttons are off until it is back. The drawer follows the daemon with
-bar-anchor's `link`: it reconnects every 0.8 seconds, skips a line it cannot
-read (a newer daemon's event) instead of dropping the stream, and tells a
-daemon that came back that it is open (`board_visible`).
+bar-anchor's `link`: it reconnects after 0.8 seconds, then after twice as long
+each time, up to 10 seconds, and skips a line it cannot read (a newer daemon's
+event) instead of dropping the stream. Once the first snapshot of a daemon that
+came back is there, it tells it that it is open (`board_visible`). While only a
+ping went unanswered and the stream still holds, it asks again every 20 seconds.
 
 The drawer redraws its clocks (durations, "checked 40s ago") every second
 while open and rebuilds a tab only when what it shows changed, so hover and

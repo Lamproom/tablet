@@ -85,10 +85,14 @@ enum PingOutcome {
 struct Liveness {
     /// Since when there is no daemon behind this.
     lost: Option<f64>,
+    /// The stream ended: only a new one says how things are.
+    ended: bool,
     /// When the last snapshot or ping reply came.
     heard: f64,
     /// A quiet-period ping is already in flight.
     pinging: bool,
+    /// When the last ping went out.
+    asked: f64,
     /// Bumped on reconnect, heard updates, and new pings to drop stale replies.
     seq: u64,
 }
@@ -106,6 +110,20 @@ impl Liveness {
     fn reconnected(&mut self) {
         self.seq = self.seq.wrapping_add(1);
         self.pinging = false;
+        self.asked = 0.0;
+        self.ended = false;
+    }
+
+    /// A command's answer: the daemon is there, but behind a stream that
+    /// ended the snapshot shown is still the old one.
+    fn answered(&mut self, now: f64) -> bool {
+        !self.ended && self.heard_now(now)
+    }
+
+    /// The daemon's stream ended; returns true on transition from online.
+    fn stream_ended(&mut self, now: f64) -> bool {
+        self.ended = true;
+        self.lose(now)
     }
 
     /// Resets the quiet timer on open/show unless already known offline.
@@ -130,10 +148,17 @@ impl Liveness {
 
     /// Starts one quiet-period ping when open past [`QUIET_FOR`], returning its sequence number.
     fn begin_ping(&mut self, now: f64) -> Option<u64> {
-        if self.lost.is_none() && !self.pinging && self.heard > 0.0 && now - self.heard > QUIET_FOR
+        // Offline too, while the stream holds: a daemon that was only
+        // stalled has nothing new to say, so nothing else would bring the
+        // buttons back.
+        if !self.ended
+            && !self.pinging
+            && self.heard > 0.0
+            && now - self.heard.max(self.asked) > QUIET_FOR
         {
             self.seq = self.seq.wrapping_add(1);
             self.pinging = true;
+            self.asked = now;
             Some(self.seq)
         } else {
             None
@@ -389,6 +414,8 @@ pub struct Board {
     last_hints: RefCell<Vec<(&'static str, &'static str)>>,
     /// Daemon liveness and quiet-period ping state.
     live: Cell<Liveness>,
+    /// The stream is back and its first snapshot has not come yet.
+    relinked: Cell<bool>,
     /// A rebuild took the focused button away: Enter is nobody's until you
     /// move again.
     unfocused: Cell<bool>,
@@ -501,6 +528,7 @@ impl Board {
             footer_box,
             last_hints: RefCell::new(vec![]),
             live: Cell::new(Liveness::default()),
+            relinked: Cell::new(false),
             unfocused: Cell::new(false),
             again: RefCell::new(Again::default()),
             first_press: Cell::new(None),
@@ -608,6 +636,12 @@ impl Board {
                 self.drawer.close(Close::OtherDrawer);
             }
             Msg::Event(Event::Snapshot { snapshot }) => {
+                // The daemon sends this as it takes the board on. Said any
+                // earlier, on a connection of its own, "visible" may come
+                // before there is a board, and the daemon forgets it.
+                if self.relinked.replace(false) {
+                    self.drawer.reconnected();
+                }
                 *self.snap.borrow_mut() = Some(*snapshot);
                 let mut l = self.live.get();
                 let recovered = l.heard_now(tablet_core::now());
@@ -623,11 +657,11 @@ impl Board {
                 let mut l = self.live.get();
                 l.reconnected();
                 self.live.set(l);
-                self.drawer.reconnected();
+                self.relinked.set(true);
             }
             Msg::Alive => {
                 let mut l = self.live.get();
-                let recovered = l.heard_now(tablet_core::now());
+                let recovered = l.answered(tablet_core::now());
                 self.live.set(l);
                 if recovered {
                     self.invalidate_all();
@@ -1223,7 +1257,7 @@ impl Board {
     /// it is: the last there was.
     fn lose(self: &Rc<Self>) {
         let mut l = self.live.get();
-        let changed = l.lose(tablet_core::now());
+        let changed = l.stream_ended(tablet_core::now());
         self.live.set(l);
         if changed {
             self.invalidate_all();
@@ -2868,6 +2902,29 @@ mod tests {
         assert!(!l.heard_now(131.0));
         assert_eq!(l.finish_ping(old_seq, false, 135.0), PingOutcome::Stale);
         assert!(l.lost.is_none());
+    }
+
+    #[test]
+    fn a_failed_ping_is_not_the_last_one() {
+        let mut l = Liveness::default();
+        l.heard_now(100.0);
+        let seq = l.begin_ping(121.0).unwrap();
+        l.finish_ping(seq, false, 126.0);
+        assert!(l.lost.is_some());
+        // The stream never broke and nothing changed, so no snapshot comes:
+        // only another ping can find the daemon again.
+        let seq = l.begin_ping(160.0).expect("asks again while offline");
+        assert_eq!(
+            l.finish_ping(seq, true, 160.1),
+            PingOutcome::Alive { recovered: true }
+        );
+        // With the stream gone the snapshot is the old one, whoever answers.
+        l.stream_ended(170.0);
+        assert!(l.begin_ping(250.0).is_none());
+        assert!(!l.answered(250.0));
+        assert!(l.lost.is_some());
+        l.reconnected();
+        assert!(l.heard_now(251.0));
     }
 
     #[test]
