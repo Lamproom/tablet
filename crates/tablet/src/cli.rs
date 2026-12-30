@@ -1211,12 +1211,10 @@ fn wifi_cmd(action: Option<&str>, arg: Option<&str>) -> Result<i32> {
             // Optional passphrase read securely from stdin when piped or prompted with echo off, never argv.
             let passphrase = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                 let need_pw = snapshot().is_none_or(|s| {
-                    s.network
-                        .wifi
-                        .networks
-                        .iter()
-                        .find(|n| n.ssid == ssid)
-                        .is_none_or(|n| !n.saved && n.security.asks())
+                    // An open twin may be the first of them. It is joined last.
+                    let mut named = s.network.wifi.networks.iter().filter(|n| n.ssid == ssid);
+                    let known = named.clone().next().is_some();
+                    !known || !named.clone().any(|n| n.saved) && named.any(|n| n.security.asks())
                 });
                 if need_pw {
                     read_passphrase_tty(&format!("Passphrase for {ssid}: "))
