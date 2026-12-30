@@ -1552,9 +1552,8 @@ fn disconnect(d: &Shared, what: Ending) -> Result<String> {
                     };
                     let target = spec.as_deref().unwrap_or(p);
                     let r = crate::driver::wireguard::down(target);
-                    if r.is_ok() {
-                        crate::daemon_net::refresh_network(d);
-                    }
+                    // Also when it failed: the link may be gone already.
+                    crate::daemon_net::refresh_network(d);
                     r
                 }
                 #[cfg(not(target_os = "linux"))]
