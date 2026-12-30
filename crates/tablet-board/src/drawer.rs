@@ -2002,6 +2002,12 @@ impl Board {
             Tab::Doctor => self.render_doctor(&s),
             Tab::History => self.render_history(&s),
         }
+        // The focus goes back without taking the list back to it: the wheel
+        // may have gone elsewhere since.
+        let view = self.scroll.child().and_downcast::<gtk::Viewport>();
+        if let Some(v) = &view {
+            v.set_scroll_to_focus(false);
+        }
         if let Some(t) = typing_hidden.filter(|t| t.is_ancestor(&self.content)) {
             t.grab_focus_without_selecting();
         }
@@ -2029,6 +2035,9 @@ impl Board {
         } else if had_content_focus && !now_in_editable {
             gtk::prelude::GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
             self.unfocused.set(true);
+        }
+        if let Some(v) = &view {
+            v.set_scroll_to_focus(true);
         }
         {
             let drawn = self.drawn.borrow();
