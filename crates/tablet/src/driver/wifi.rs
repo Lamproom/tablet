@@ -102,9 +102,11 @@ pub fn set_power(conn: &Connection, pref: &str, enabled: bool) -> Result<()> {
     }
 }
 
-pub fn scan(conn: &Connection, pref: &str) -> Result<()> {
+/// Starts a scan. Returns when the one before it ended, where the backend
+/// says so (NetworkManager's `LastScan`).
+pub fn scan(conn: &Connection, pref: &str) -> Result<Option<i64>> {
     match detect(conn, pref) {
-        WifiBackend::Iwd => iwd_scan(conn),
+        WifiBackend::Iwd => iwd_scan(conn).map(|()| None),
         WifiBackend::NetworkManager => nm_scan(conn),
         WifiBackend::None => Err(anyhow!("no Wi-Fi backend running")),
     }
@@ -887,10 +889,14 @@ fn nm_set_power(conn: &Connection, enabled: bool) -> Result<()> {
     Ok(())
 }
 
-fn nm_scan(conn: &Connection) -> Result<()> {
+fn nm_scan(conn: &Connection) -> Result<Option<i64>> {
     let owner =
         dbus::owner(conn, NM_BUS)?.ok_or_else(|| anyhow!("NetworkManager is not running"))?;
     let (dev_path, _) = nm_wifi_device(conn, &owner, &mut Default::default())?;
+    // NetworkManager scans by itself too, so what was last read is no guide.
+    let before = nm_props(conn, &owner, &dev_path, NM_WIRELESS)?
+        .get("LastScan")
+        .and_then(Value::as_i64);
     let opts: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
     zbus::block_on(conn.call_method(
         Some(owner.as_str()),
@@ -899,7 +905,7 @@ fn nm_scan(conn: &Connection) -> Result<()> {
         "RequestScan",
         &(opts,),
     ))?;
-    Ok(())
+    Ok(before)
 }
 
 fn nm_connect(

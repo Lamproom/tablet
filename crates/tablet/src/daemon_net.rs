@@ -552,10 +552,9 @@ pub fn wifi_power(_d: &Shared, _enabled: bool) -> Result<String> {
 pub fn wifi_scan(d: &Shared) -> Result<()> {
     let pref = d.lock().m.cfg.network.backend.clone();
     let conn = crate::driver::dbus::connect()?;
-    crate::driver::wifi::scan(&conn, &pref)?;
+    let before = crate::driver::wifi::scan(&conn, &pref)?;
     // The call returns when the scan begins. What it finds comes in over
     // the next seconds, so look again until the backend says it is done.
-    let before = d.lock().m.network().wifi.last_scan;
     let d = d.clone();
     std::thread::spawn(move || {
         for n in 0..SCAN_LOOKS {
