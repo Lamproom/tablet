@@ -213,7 +213,7 @@ fn default_true() -> bool {
 
 /// What tells a program which desktop it is on. Nothing else of a client's
 /// environment is taken.
-const DESKTOP: [&str; 9] = [
+const DESKTOP: [&str; 11] = [
     "WAYLAND_DISPLAY",
     "DISPLAY",
     "XAUTHORITY",
@@ -223,6 +223,8 @@ const DESKTOP: [&str; 9] = [
     "HYPRLAND_INSTANCE_SIGNATURE",
     "SWAYSOCK",
     "NIRI_SOCKET",
+    "ROADBED_SOCKET",
+    "ROADBED_SHELL_SOCKET",
 ];
 
 /// The variables of those that say which desktop it is.
@@ -533,6 +535,8 @@ mod tests {
     fn only_the_desktop_is_taken_from_a_client() {
         let vars = [
             ("WAYLAND_DISPLAY", "wayland-1"),
+            ("ROADBED_SOCKET", "/run/user/1000/roadbed.wayland-1.42.sock"),
+            ("ROADBED_SHELL_SOCKET", "/run/user/1000/roadbed-shell.sock"),
             ("DISPLAY", ""),
             ("LD_PRELOAD", "/tmp/x.so"),
             ("PATH", "/tmp"),
@@ -541,7 +545,17 @@ mod tests {
         let kept = desktop_vars(vars.into_iter().collect());
         assert_eq!(
             kept.into_iter().collect::<Vec<_>>(),
-            vec![("WAYLAND_DISPLAY".to_string(), "wayland-1".to_string())]
+            vec![
+                (
+                    "ROADBED_SHELL_SOCKET".to_string(),
+                    "/run/user/1000/roadbed-shell.sock".to_string()
+                ),
+                (
+                    "ROADBED_SOCKET".to_string(),
+                    "/run/user/1000/roadbed.wayland-1.42.sock".to_string()
+                ),
+                ("WAYLAND_DISPLAY".to_string(), "wayland-1".to_string()),
+            ]
         );
     }
 
