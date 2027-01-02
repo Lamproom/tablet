@@ -32,7 +32,10 @@ for whatever you change.
 `cargo clippy --workspace --all-targets -- -D warnings`, `tools/e2e.sh`
 (the real daemon, bar and CLI against `tools/fake-openvpn3.py` on a private
 bus) and `tools/e2e-management.sh` (the same against the Windows and macOS
-driver, on Linux, with `tools/fake-openvpn2.py` in place of openvpn). Run `cargo deny check` too. The drawer needs
+driver, on Linux, with `tools/fake-openvpn2.py` in place of openvpn), and
+`tools/test-gtk-live.sh` (the ignored live GTK4 Wi-Fi drawer test under Xvfb
+and an isolated D-Bus session, run nightly by Switchyard as
+`tablet-gtk-live`). Run `cargo deny check` too. The drawer needs
 gtk4-layer-shell; there is no GitHub Actions CI. `lamproom-release` (bar-anchor's
 `tools/release.sh`) tests, builds and publishes a release from this desk. A release's notes
 are `docs/releases/<version>.md`, in plain words for whoever installs it;
