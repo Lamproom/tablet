@@ -1220,7 +1220,18 @@ fn wifi_cmd(action: Option<&str>, arg: Option<&str>) -> Result<i32> {
                     !known || !named.clone().any(|n| n.saved) && named.any(|n| n.security.asks())
                 });
                 if need_pw {
-                    read_passphrase_tty(&format!("Passphrase for {ssid}: "))
+                    match read_passphrase_tty(&format!("Passphrase for {ssid}: ")) {
+                        Passphrase::Entered(pw) => pw,
+                        #[cfg(unix)]
+                        Passphrase::Interrupted(sig) => {
+                            // SAFETY: termios and original signal dispositions
+                            // have already been restored before re-raising.
+                            unsafe {
+                                libc::raise(sig);
+                            }
+                            return Ok(128 + sig);
+                        }
+                    }
                 } else {
                     None
                 }
@@ -1247,53 +1258,248 @@ fn wifi_cmd(action: Option<&str>, arg: Option<&str>) -> Result<i32> {
     }
 }
 
+enum Passphrase {
+    Entered(Option<tablet_core::protocol::SecretString>),
+    #[cfg(unix)]
+    Interrupted(libc::c_int),
+}
+
 #[cfg(unix)]
-fn read_passphrase_tty(prompt: &str) -> Option<tablet_core::protocol::SecretString> {
-    use std::io::BufRead;
-    use std::os::unix::io::AsRawFd;
-    let stdin = std::io::stdin();
-    let fd = stdin.as_raw_fd();
-    let mut old: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(fd, &mut old) } != 0 {
-        return None;
-    }
-    struct Restore {
-        fd: libc::c_int,
-        old: libc::termios,
-    }
-    impl Drop for Restore {
-        fn drop(&mut self) {
+mod tty {
+    use std::cell::UnsafeCell;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    struct SavedTermios(UnsafeCell<libc::termios>);
+    // SAFETY: written only while `TTY_LOCK` is held, `HAS_TERMIOS` is false,
+    // and our signal handlers are not installed; read by the signal handler
+    // only after `HAS_TERMIOS` is published with Release ordering.
+    unsafe impl Sync for SavedTermios {}
+
+    static TTY_LOCK: Mutex<()> = Mutex::new(());
+    static SAVED_TERMIOS: SavedTermios = SavedTermios(UnsafeCell::new(
+        // SAFETY: libc::termios is plain old data; overwritten before read.
+        unsafe { std::mem::zeroed() },
+    ));
+    static HAS_TERMIOS: AtomicBool = AtomicBool::new(false);
+    static TTY_FD: AtomicI32 = AtomicI32::new(-1);
+    static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+    static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
+
+    const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+    extern "C" fn on_tty_signal(sig: libc::c_int) {
+        let _ = INTERRUPTED.compare_exchange(0, sig, Ordering::AcqRel, Ordering::Relaxed);
+        if HAS_TERMIOS.load(Ordering::Acquire) {
+            let tfd = TTY_FD.load(Ordering::Relaxed);
+            if tfd >= 0 {
+                // SAFETY: tcsetattr is async-signal-safe and SAVED_TERMIOS is
+                // immutable while HAS_TERMIOS is true.
+                unsafe {
+                    libc::tcsetattr(tfd, libc::TCSANOW, SAVED_TERMIOS.0.get());
+                }
+            }
+        }
+        let wfd = WAKE_FD.load(Ordering::Relaxed);
+        if wfd >= 0 {
+            let b = 1u8;
+            // SAFETY: write of 1 byte to a non-blocking pipe is async-signal-safe.
             unsafe {
-                libc::tcsetattr(self.fd, libc::TCSANOW, &self.old);
+                let _ = libc::write(wfd, (&raw const b).cast(), 1);
             }
         }
     }
-    let mut noecho = old;
-    noecho.c_lflag &= !libc::ECHO;
-    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &noecho) } != 0 {
-        return None;
-    }
-    let _restore = Restore { fd, old };
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    let ok = stdin.lock().read_line(&mut line).is_ok();
-    eprintln!();
-    if !ok {
-        return None;
-    }
-    let t = line.trim_end_matches(['\r', '\n']).to_string();
-    unsafe {
-        for b in line.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
+
+    fn set_pipe_flags(fd: libc::c_int) {
+        // SAFETY: valid open pipe descriptor.
+        unsafe {
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            if fd_flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            }
+            let fl = libc::fcntl(fd, libc::F_GETFL);
+            if fl >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
         }
     }
-    (!t.is_empty()).then(|| tablet_core::protocol::SecretString::new(t))
+
+    struct Guard {
+        tty_fd: libc::c_int,
+        old: libc::termios,
+        pipe_fds: [libc::c_int; 2],
+        prev: [(libc::c_int, libc::sigaction); 3],
+        installed: usize,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: restores termios before clearing globals and restoring
+            // original signal dispositions; pipe fds close only after handlers
+            // are restored so the handler can never touch a closed fd.
+            unsafe {
+                libc::tcsetattr(self.tty_fd, libc::TCSANOW, &self.old);
+            }
+            HAS_TERMIOS.store(false, Ordering::Release);
+            TTY_FD.store(-1, Ordering::Release);
+            WAKE_FD.store(-1, Ordering::Release);
+            for i in (0..self.installed).rev() {
+                let (sig, act) = &self.prev[i];
+                unsafe {
+                    libc::sigaction(*sig, act, std::ptr::null_mut());
+                }
+            }
+            for fd in self.pipe_fds {
+                if fd >= 0 {
+                    unsafe {
+                        libc::close(fd);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn read_passphrase_from_fd(fd: libc::c_int, prompt: &str) -> super::Passphrase {
+        use std::io::Write;
+        let _lock = TTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut old: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut old) } != 0 {
+            return super::Passphrase::Entered(None);
+        }
+        let mut pipe_fds = [-1; 2];
+        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+            return super::Passphrase::Entered(None);
+        }
+        set_pipe_flags(pipe_fds[0]);
+        set_pipe_flags(pipe_fds[1]);
+
+        unsafe {
+            *SAVED_TERMIOS.0.get() = old;
+        }
+        TTY_FD.store(fd, Ordering::Release);
+        WAKE_FD.store(pipe_fds[1], Ordering::Release);
+        INTERRUPTED.store(0, Ordering::Release);
+        HAS_TERMIOS.store(true, Ordering::Release);
+
+        let mut guard = Guard {
+            tty_fd: fd,
+            old,
+            pipe_fds,
+            prev: unsafe { std::mem::zeroed() },
+            installed: 0,
+        };
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = on_tty_signal as *const () as libc::sighandler_t;
+        sa.sa_flags = 0;
+        unsafe {
+            libc::sigemptyset(&mut sa.sa_mask);
+        }
+        for sig in SIGNALS {
+            let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(sig, &sa, &mut prev) } == 0 {
+                guard.prev[guard.installed] = (sig, prev);
+                guard.installed += 1;
+            }
+        }
+
+        let mut noecho = old;
+        noecho.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &noecho) } != 0 {
+            return super::Passphrase::Entered(None);
+        }
+
+        if !prompt.is_empty() {
+            eprint!("{prompt}");
+            let _ = std::io::stderr().flush();
+        }
+
+        let mut buf: Vec<u8> = Vec::new();
+        const MAX_PASS: usize = 64 * 1024;
+        loop {
+            if INTERRUPTED.load(Ordering::Acquire) != 0 {
+                break;
+            }
+            let mut pfds = [
+                libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: pipe_fds[0],
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if pfds[1].revents != 0 || INTERRUPTED.load(Ordering::Acquire) != 0 {
+                break;
+            }
+            if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                let mut byte = 0u8;
+                let n = unsafe { libc::read(fd, (&raw mut byte).cast(), 1) };
+                if n == 1 {
+                    if byte == b'\n' {
+                        break;
+                    }
+                    if buf.len() < MAX_PASS {
+                        buf.push(byte);
+                    }
+                } else if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let sig = INTERRUPTED.load(Ordering::Acquire);
+        let entered = if sig == 0 {
+            let trimmed = buf.strip_suffix(b"\r").unwrap_or(&buf).to_vec();
+            let s = String::from_utf8(trimmed).ok();
+            s.filter(|v| !v.is_empty())
+                .map(tablet_core::protocol::SecretString::new)
+        } else {
+            None
+        };
+        // SAFETY: scrubs raw passphrase bytes before freeing `buf`.
+        unsafe {
+            for b in &mut buf {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        drop(guard);
+        if !prompt.is_empty() {
+            eprintln!();
+        }
+        if sig != 0 {
+            super::Passphrase::Interrupted(sig)
+        } else {
+            super::Passphrase::Entered(entered)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_passphrase_tty(prompt: &str) -> Passphrase {
+    use std::os::unix::io::AsRawFd;
+    tty::read_passphrase_from_fd(std::io::stdin().as_raw_fd(), prompt)
 }
 
 #[cfg(not(unix))]
-fn read_passphrase_tty(_prompt: &str) -> Option<tablet_core::protocol::SecretString> {
-    None
+fn read_passphrase_tty(_prompt: &str) -> Passphrase {
+    Passphrase::Entered(None)
 }
 
 /// What to say about a host that needs `p`, and the exit status: 75 when
@@ -2313,5 +2519,104 @@ mod tests {
         assert!(parse_need(&s(&["work", "--"])).is_err());
         assert!(parse_need(&s(&["--bogus", "--", "x"])).is_err());
         assert!(parse_need(&s(&["a", "b", "--", "x"])).is_err());
+    }
+
+    #[cfg(unix)]
+    mod pty_tests {
+        use super::*;
+        use std::sync::Mutex;
+
+        static PTY_LOCK: Mutex<()> = Mutex::new(());
+
+        struct Fd(libc::c_int);
+        impl Drop for Fd {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        libc::close(self.0);
+                    }
+                }
+            }
+        }
+
+        fn open_pty() -> (Fd, Fd) {
+            let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+            assert!(master >= 0, "posix_openpt failed");
+            let master = Fd(master);
+            assert_eq!(unsafe { libc::grantpt(master.0) }, 0, "grantpt failed");
+            assert_eq!(unsafe { libc::unlockpt(master.0) }, 0, "unlockpt failed");
+            let name = unsafe { libc::ptsname(master.0) };
+            assert!(!name.is_null(), "ptsname failed");
+            let slave = unsafe { libc::open(name, libc::O_RDWR | libc::O_NOCTTY) };
+            assert!(slave >= 0, "open slave failed");
+            (master, Fd(slave))
+        }
+
+        fn get_lflag(fd: libc::c_int) -> libc::tcflag_t {
+            let mut t: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(fd, &mut t) }, 0);
+            t.c_lflag
+        }
+
+        fn wait_echo_off(fd: libc::c_int) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if (get_lflag(fd) & libc::ECHO) == 0 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for ECHO to clear");
+        }
+
+        #[test]
+        fn read_passphrase_hides_echo_and_restores_it() {
+            let _lock = PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (master, slave) = open_pty();
+            assert_ne!(get_lflag(slave.0) & libc::ECHO, 0);
+            let master_fd = master.0;
+            let slave_fd = slave.0;
+            let writer = std::thread::spawn(move || {
+                wait_echo_off(slave_fd);
+                let data = b"hunter2\n";
+                let n = unsafe { libc::write(master_fd, data.as_ptr().cast(), data.len()) };
+                assert_eq!(n, data.len() as isize);
+            });
+            let got = tty::read_passphrase_from_fd(slave.0, "");
+            writer.join().unwrap();
+            match got {
+                Passphrase::Entered(Some(s)) => assert_eq!(s.as_str(), "hunter2"),
+                Passphrase::Entered(None) => panic!("expected passphrase"),
+                Passphrase::Interrupted(sig) => panic!("unexpected signal {sig}"),
+            }
+            assert_ne!(get_lflag(slave.0) & libc::ECHO, 0);
+            let mut pfd = libc::pollfd {
+                fd: master.0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+            assert_eq!(rc, 0, "passphrase must not be echoed back to master");
+        }
+
+        #[test]
+        fn read_passphrase_restores_echo_on_sigint() {
+            let _lock = PTY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (master, slave) = open_pty();
+            assert_ne!(get_lflag(slave.0) & libc::ECHO, 0);
+            let master_fd = master.0;
+            let slave_fd = slave.0;
+            let killer = std::thread::spawn(move || {
+                wait_echo_off(slave_fd);
+                let partial = b"part";
+                let _ = unsafe { libc::write(master_fd, partial.as_ptr().cast(), partial.len()) };
+                std::thread::sleep(Duration::from_millis(10));
+                assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGINT) }, 0);
+            });
+            let got = tty::read_passphrase_from_fd(slave.0, "");
+            killer.join().unwrap();
+            assert!(matches!(got, Passphrase::Interrupted(libc::SIGINT)));
+            assert_ne!(get_lflag(slave.0) & libc::ECHO, 0);
+        }
     }
 }
