@@ -1,18 +1,12 @@
-//! Best-effort desktop notifications via `org.freedesktop.Notifications`
-//! (Telegraph or any Freedesktop notification daemon). Runs on a helper thread
-//! with a short timeout and never stalls Tablet.
+//! Best-effort desktop notifications via `bar_anchor::notify`
+//! (`org.freedesktop.Notifications`). Runs on a helper thread with a short
+//! timeout and never stalls Tablet.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use bar_anchor::notify::{Notification, Urgency, send_with_bus, watch_actions};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tablet_core::state::NoticeEvent;
-use zbus::Connection;
-
-fn escape_markup(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
 
 /// Opens the drawer, for the button on a notification.
 pub type Open = Arc<dyn Fn() + Send + Sync>;
@@ -31,9 +25,8 @@ pub fn send_async(notice: NoticeEvent, desktop: BTreeMap<String, String>, open: 
         });
 }
 
-/// The connection that hears the buttons, once a notification had one: they
-/// are told to the one that sent it.
-static LISTENING: Mutex<Option<Connection>> = Mutex::new(None);
+/// Whether the `ActionInvoked` watcher thread has been started.
+static WATCHING: Mutex<bool> = Mutex::new(false);
 /// The notifications with a button, newest last, each with who showed it: a
 /// notification daemon that starts again counts from one again.
 static OURS: Mutex<VecDeque<(String, u32)>> = Mutex::new(VecDeque::new());
@@ -42,117 +35,46 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Hears the buttons on `conn` until the bus goes away.
-fn listen(conn: &Connection, open: Open) -> zbus::Result<()> {
-    let rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface("org.freedesktop.Notifications")
-        .member("ActionInvoked")
-        .path("/org/freedesktop/Notifications")
-        .build()?;
-    let mut stream = zbus::block_on(zbus::MessageStream::for_match_rule(
-        rule,
-        conn,
-        std::num::NonZeroUsize::new(16),
-    ))?;
-    std::thread::Builder::new()
-        .name("notify-open".into())
-        .spawn(move || {
-            zbus::block_on(async {
-                use futures_core::Stream;
-                while let Some(m) =
-                    std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await
-                {
-                    let Ok(m) = m else { continue };
-                    let from = sender(&m);
-                    if let Ok((id, _)) = m.body().deserialize::<(u32, String)>()
-                        && lock(&OURS).contains(&(from, id))
-                    {
-                        open();
-                    }
-                }
-            });
-            *lock(&LISTENING) = None;
-        })?;
-    Ok(())
-}
-
-fn sender(m: &zbus::Message) -> String {
-    m.header()
-        .sender()
-        .map(|s| s.to_string())
-        .unwrap_or_default()
-}
-
-fn send(notice: &NoticeEvent, desktop: &BTreeMap<String, String>, open: Open) -> zbus::Result<()> {
-    if !notice.opens {
-        let conn = connect(desktop)?;
-        return notify(&conn, notice).map(|_| ());
+fn ensure_watcher(bus_address: Option<&str>, open: Open) -> Result<(), String> {
+    let mut watching = lock(&WATCHING);
+    if *watching {
+        return Ok(());
     }
-    let conn = {
-        let mut l = lock(&LISTENING);
-        match &*l {
-            Some(c) => c.clone(),
-            None => {
-                let c = connect(desktop)?;
-                // Before it is shown, so no press is missed.
-                listen(&c, open)?;
-                l.insert(c).clone()
-            }
+    watch_actions(bus_address, move |sender, id, _key| {
+        if lock(&OURS).contains(&(sender, id)) {
+            open();
         }
-    };
-    let id = notify(&conn, notice)?;
-    let mut ours = lock(&OURS);
-    ours.push_back(id);
-    if ours.len() > 32 {
-        ours.pop_front();
-    }
+    })?;
+    *watching = true;
     Ok(())
 }
 
-fn connect(desktop: &BTreeMap<String, String>) -> zbus::Result<Connection> {
-    let addr = desktop
-        .get("DBUS_SESSION_BUS_ADDRESS")
-        .cloned()
-        .or_else(|| std::env::var("DBUS_SESSION_BUS_ADDRESS").ok());
-    let builder = match addr {
-        Some(a) => zbus::connection::Builder::address(a.as_str()),
-        None => zbus::connection::Builder::session(),
+fn send(
+    notice: &NoticeEvent,
+    desktop: &BTreeMap<String, String>,
+    open: Open,
+) -> Result<(), String> {
+    let addr = desktop.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str);
+    let urgency = match notice.urgency {
+        "low" => Urgency::Low,
+        "critical" => Urgency::Critical,
+        _ => Urgency::Normal,
     };
-    zbus::block_on(builder.method_timeout(Duration::from_secs(2)).build())
-}
-
-/// Who shows it, and the number it got.
-fn notify(conn: &Connection, notice: &NoticeEvent) -> zbus::Result<(String, u32)> {
-    let urgency: u8 = match notice.urgency {
-        "low" => 0,
-        "critical" => 2,
-        _ => 1,
-    };
-    let mut hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
-    hints.insert("urgency", zbus::Variant::from(urgency));
-    // Never Connect: that takes a look at what asks for it.
-    let actions: Vec<&str> = if notice.opens {
-        vec!["default", "Open", "open", "Open"]
-    } else {
-        vec![]
-    };
-    let body = escape_markup(&notice.body);
-    let reply = zbus::block_on(conn.call_method(
-        Some("org.freedesktop.Notifications"),
-        "/org/freedesktop/Notifications",
-        Some("org.freedesktop.Notifications"),
-        "Notify",
-        &(
-            "Tablet",
-            0u32,
-            "lamproom-tablet",
-            notice.summary.as_str(),
-            body.as_str(),
-            actions,
-            hints,
-            -1i32,
-        ),
-    ))?;
-    Ok((sender(&reply), reply.body().deserialize()?))
+    let mut notif = Notification::new("Tablet", notice.summary.as_str(), notice.body.as_str())
+        .icon("lamproom-tablet")
+        .urgency(urgency);
+    if notice.opens {
+        // Never Connect: that takes a look at what asks for it.
+        notif = notif.action("default", "Open").action("open", "Open");
+        ensure_watcher(addr, open)?;
+        // Hold OURS across Notify so an immediate ActionInvoked cannot race registration.
+        let mut ours = lock(&OURS);
+        let sent = send_with_bus(addr, &notif, Duration::from_secs(2))?;
+        ours.push_back((sent.sender, sent.id));
+        if ours.len() > 32 {
+            ours.pop_front();
+        }
+        return Ok(());
+    }
+    send_with_bus(addr, &notif, Duration::from_secs(2)).map(|_| ())
 }

@@ -4133,7 +4133,7 @@ mod tests {
                 },
             ];
             board.handle(Msg::Event(Event::Snapshot {
-                snapshot: Box::new(stress),
+                snapshot: Box::new(stress.clone()),
             }));
 
             let base_w = board.cfg.borrow().drawer.width;
@@ -4148,28 +4148,39 @@ mod tests {
                 };
                 let prov = gtk::CssProvider::new();
                 let is_large = matches!(scale, bar_anchor::config::Scale::Large);
-                if is_large {
+                let audit_board = if is_large {
                     prov.load_from_string(&bar_anchor::look::base_css_for(&bcfg));
                     gtk::style_context_add_provider_for_display(
                         &display,
                         &prov,
-                        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+                        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 5,
                     );
-                    board.drawer().window().add_css_class("scale-large");
-                }
+                    let ab = Board::new(app, tx.clone(), true);
+                    ab.drawer().window().add_css_class("drawer");
+                    ab.drawer().window().add_css_class("tablet");
+                    ab.drawer().window().add_css_class("scale-large");
+                    ab.drawer().window().present();
+                    ab.handle(Msg::Event(Event::Snapshot {
+                        snapshot: Box::new(stress.clone()),
+                    }));
+                    ab.drawer().open(None, |_| {});
+                    ab
+                } else {
+                    board.clone()
+                };
                 let cap = bcfg.effective_width(base_w).round() as i32;
                 let floor = bar_anchor::kit::DEFAULT_FONT_FLOOR_PX * scale.factor();
                 for tab in Tab::ALL {
-                    board.set_tab(tab);
-                    board.built.borrow_mut().clear();
-                    board.render();
+                    audit_board.set_tab(tab);
+                    audit_board.built.borrow_mut().clear();
+                    audit_board.render();
                     pump(50);
                     let ctx = format!("{scale_name}/{tab:?}");
-                    bar_anchor::kit::assert_width_fit(&board.panel, cap, &ctx);
-                    bar_anchor::kit::assert_font_floor(&board.panel, floor, &ctx);
+                    bar_anchor::kit::assert_width_fit(&audit_board.panel, cap, &ctx);
+                    bar_anchor::kit::assert_font_floor(&audit_board.panel, floor, &ctx);
                 }
                 if is_large {
-                    board.drawer().window().remove_css_class("scale-large");
+                    audit_board.drawer().window().destroy();
                     gtk::style_context_remove_provider_for_display(&display, &prov);
                 }
             }
